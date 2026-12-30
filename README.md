@@ -20,6 +20,8 @@ This is the initial foundation. Scrollback navigation, tabs, and broader termina
 
 Requires Rust 1.89 or newer.
 
+Prebuilt Windows and Linux x86_64 builds are attached to the [GitHub releases](https://github.com/YungPabloYT/procterm/releases).
+
 ```sh
 cargo run --release
 ```
