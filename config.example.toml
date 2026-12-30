@@ -1,0 +1,24 @@
+# Created automatically on first run. Edit this file to customize Procterm.
+# Linux: ~/.config/procterm/config.toml
+# Windows: %APPDATA%\procterm\config.toml
+
+# shell = "/usr/bin/fish"
+# shell_args = ["-l"]
+# font_family = "JetBrains Mono"
+font_size = 14.0
+scrollback = 10000
+
+[theme]
+background = "#101318"
+# 0.0 is transparent; 1.0 is opaque.
+background_opacity = 0.9
+foreground = "#d8dee9"
+cursor = "#88c0d0"
+# Leave disabled for a crisp, stationary cursor.
+cursor_smear = false
+palette = [
+  "#3b4252", "#bf616a", "#a3be8c", "#ebcb8b",
+  "#81a1c1", "#b48ead", "#88c0d0", "#e5e9f0",
+  "#4c566a", "#bf616a", "#a3be8c", "#ebcb8b",
+  "#81a1c1", "#b48ead", "#8fbcbb", "#eceff4",
+]

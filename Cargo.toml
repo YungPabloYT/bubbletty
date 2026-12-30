@@ -1,0 +1,18 @@
+[package]
+name = "procterm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A lightweight, CPU-rendered terminal emulator"
+
+[dependencies]
+anyhow = "1.0"
+cpui = "0.4.3"
+directories = "6.0"
+portable-pty = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+vt100 = "0.16"
+
+[profile.dev.package."*"]
+opt-level = 2
