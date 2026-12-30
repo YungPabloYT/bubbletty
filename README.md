@@ -8,19 +8,20 @@ A native terminal emulator built with [CPUI](https://github.com/DEEIX-AI/cpui), 
 
 - Windows and Linux PTY-backed shells
 - CPU-rendered, resizable monospace terminal with ANSI colors and common keyboard input
+- Mouse-wheel scrollback navigation
 - Mouse drag text selection with `Ctrl+Shift+C` to copy (plain `Ctrl+C` sends an interrupt)
 - Optional fading cursor smear, disabled by default
 - Draggable top strip for borderless Windows windows
 - TOML configuration for the shell, font family and size, scrollback capacity, background opacity, cursor smear, and terminal palette
 - No GPU rendering dependency
 
-This is the initial foundation. Scrollback navigation, tabs, and broader terminal protocol support are not implemented yet.
+Tabs and broader terminal protocol support are not implemented yet.
 
 ## Build and run
 
 Requires Rust 1.89 or newer.
 
-Prebuilt Windows and Linux x86_64 builds are attached to the [GitHub releases](https://github.com/YungPabloYT/procterm/releases).
+Version-tagged [GitHub releases](https://github.com/YungPabloYT/procterm/releases) automatically build downloadable Windows and Linux x86_64 packages.
 
 ```sh
 cargo run --release
@@ -46,3 +47,5 @@ By default, configuration is read from `$XDG_CONFIG_HOME/procterm/config.toml` o
 Set `[theme].background_opacity` between `0.0` and `1.0` to control terminal background transparency (`1.0` is opaque). Transparency requires desktop compositor support on Linux. Windows windows are borderless at every opacity.
 
 Set `[theme].cursor_smear = true` to enable a short fading trail behind the cursor. It is disabled by default. The active config file is watched for changes. Font size and theme settings are applied live. Changes to the shell, font family, or scrollback capacity take effect after restarting Procterm.
+
+Scroll up over the terminal to browse its configured scrollback history; scroll back down to return to the live prompt.

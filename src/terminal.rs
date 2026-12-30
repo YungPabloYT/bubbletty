@@ -138,6 +138,7 @@ pub struct TerminalApp {
     dimensions: (u16, u16),
     selection: Option<CellSelection>,
     selecting: bool,
+    scroll_remainder: f32,
     cursor_trail: VecDeque<CursorTrail>,
 }
 
@@ -216,6 +217,7 @@ impl TerminalApp {
             dimensions: (24, 80),
             selection: None,
             selecting: false,
+            scroll_remainder: 0.0,
             cursor_trail: VecDeque::new(),
         })
     }
@@ -259,9 +261,10 @@ impl TerminalApp {
         let parser = &self.parser;
         let colors = self.colors;
         let selection = self.selection;
+        let show_cursor = parser.screen().scrollback() == 0;
         let now = Instant::now();
         let smear_enabled = self.config.theme.cursor_smear;
-        if smear_enabled {
+        if smear_enabled && show_cursor {
             self.cursor_trail
                 .retain(|trail| now.duration_since(trail.moved_at) < CURSOR_SMEAR_DURATION);
         } else {
@@ -330,7 +333,7 @@ impl TerminalApp {
                 }
 
                 let cursor = screen.cursor_position();
-                if !screen.hide_cursor() {
+                if show_cursor && !screen.hide_cursor() {
                     let (row, column) = cursor;
                     if usize::from(row) < visible_rows && usize::from(column) < visible_columns {
                         let x = f32::from(column) * cell_width;
@@ -388,9 +391,15 @@ impl TerminalApp {
                 rows,
                 columns,
             };
-            let (pressed, down, released, pointer) = {
+            let (pressed, down, released, pointer, scroll) = {
                 let input = ui.input();
-                (input.pressed, input.down, input.released, input.pointer)
+                (
+                    input.pressed,
+                    input.down,
+                    input.released,
+                    input.pointer,
+                    input.scroll,
+                )
             };
 
             if pressed
@@ -413,6 +422,19 @@ impl TerminalApp {
                 }
                 if released || !down {
                     self.selecting = false;
+                }
+            }
+            if response.hovered() {
+                let rows = scrollback_rows(-scroll, cell_height, &mut self.scroll_remainder);
+                if rows != 0 {
+                    let current = self.parser.screen().scrollback() as isize;
+                    let target = current.saturating_add(rows).max(0) as usize;
+                    self.parser.screen_mut().set_scrollback(target);
+                    if self.parser.screen().scrollback() == current as usize {
+                        self.scroll_remainder = 0.0;
+                    } else {
+                        ui.request_repaint();
+                    }
                 }
             }
             if pressed || down || released {
@@ -772,6 +794,22 @@ fn notify(waker: &Arc<Mutex<Option<Waker>>>) {
     }
 }
 
+fn scrollback_rows(scroll: f32, cell_height: f32, remainder: &mut f32) -> isize {
+    if !scroll.is_finite() || !cell_height.is_finite() || cell_height <= 0.0 {
+        return 0;
+    }
+
+    let total = *remainder + scroll;
+    if !total.is_finite() {
+        *remainder = 0.0;
+        return 0;
+    }
+
+    let rows = (total / cell_height).trunc() as isize;
+    *remainder = total - rows as f32 * cell_height;
+    rows
+}
+
 fn draw_selection(
     painter: &mut cpui::Painter<'_>,
     selection: CellSelection,
@@ -1001,7 +1039,9 @@ fn draw_row_backgrounds(
 
 #[cfg(test)]
 mod tests {
-    use super::{CellPosition, CellSelection, DsrRequest, DsrScanner, selection_text};
+    use super::{
+        CellPosition, CellSelection, DsrRequest, DsrScanner, scrollback_rows, selection_text,
+    };
 
     #[test]
     fn dsr_scanner_handles_queries_split_across_reads() {
@@ -1035,5 +1075,15 @@ mod tests {
             ),
             "ne\n two"
         );
+    }
+
+    #[test]
+    fn scrollback_accumulates_partial_scrolls_and_supports_both_directions() {
+        let mut remainder = 0.0;
+
+        assert_eq!(scrollback_rows(-8.0, 16.0, &mut remainder), 0);
+        assert_eq!(scrollback_rows(-8.0, 16.0, &mut remainder), -1);
+        assert_eq!(scrollback_rows(16.0, 16.0, &mut remainder), 1);
+        assert_eq!(remainder, 0.0);
     }
 }
