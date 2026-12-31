@@ -25,7 +25,7 @@ enum ReaderEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CellPosition {
-    row: u16,
+    row: isize,
     column: u16,
 }
 
@@ -438,7 +438,7 @@ impl TerminalGeometry {
         let column = ((pointer.0 - self.rect.x) / self.cell_width).floor() as isize;
         let row = ((pointer.1 - self.rect.y) / self.cell_height).floor() as isize;
         Some(CellPosition {
-            row: row.clamp(0, self.rows.saturating_sub(1) as isize) as u16,
+            row: row.clamp(0, self.rows.saturating_sub(1) as isize),
             column: column.clamp(0, self.columns.saturating_sub(1) as isize) as u16,
         })
     }
@@ -761,6 +761,7 @@ impl TerminalApp {
                         cell_width,
                         cell_height,
                         colors.foreground,
+                        parser.screen().scrollback(),
                     );
                 }
 
@@ -849,29 +850,24 @@ impl TerminalApp {
 
             if pressed && response.hovered() && command_held {
                 if let Some(position) = pointer.and_then(|at| geometry.cell_at(at, false)) {
-                    clicked_url = url_at(self.parser.screen(), position.row, position.column);
+                    clicked_url =
+                        url_at(self.parser.screen(), position.row as u16, position.column);
                 }
             } else if pressed
                 && response.hovered()
                 && let Some(position) = pointer.and_then(|at| geometry.cell_at(at, false))
             {
                 self.selection = Some(CellSelection {
-                    anchor: position,
-                    focus: position,
+                    anchor: CellPosition {
+                        row: position.row - self.parser.screen().scrollback() as isize,
+                        ..position
+                    },
+                    focus: CellPosition {
+                        row: position.row - self.parser.screen().scrollback() as isize,
+                        ..position
+                    },
                 });
                 self.selecting = true;
-            }
-            if self.selecting {
-                if let Some(pointer) = pointer {
-                    if let Some(mut selection) = self.selection {
-                        selection.focus =
-                            geometry.cell_at(pointer, true).unwrap_or(selection.focus);
-                        self.selection = Some(selection);
-                    }
-                }
-                if released || !down {
-                    self.selecting = false;
-                }
             }
             if response.hovered() {
                 let rows = scrollback_rows(-scroll, cell_height, &mut self.scroll_remainder);
@@ -879,11 +875,27 @@ impl TerminalApp {
                     let current = self.parser.screen().scrollback() as isize;
                     let target = current.saturating_add(rows).max(0) as usize;
                     self.parser.screen_mut().set_scrollback(target);
-                    if self.parser.screen().scrollback() == current as usize {
-                        self.scroll_remainder = 0.0;
-                    } else {
+                    if self.parser.screen().scrollback() != current as usize {
                         ui.request_repaint();
+                    } else {
+                        self.scroll_remainder = 0.0;
                     }
+                }
+            }
+            if self.selecting {
+                if let Some(pointer) = pointer {
+                    if let Some(mut selection) = self.selection {
+                        if let Some(position) = geometry.cell_at(pointer, true) {
+                            selection.focus = CellPosition {
+                                row: position.row - self.parser.screen().scrollback() as isize,
+                                ..position
+                            };
+                        }
+                        self.selection = Some(selection);
+                    }
+                }
+                if released || !down {
+                    self.selecting = false;
                 }
             }
             if pressed || down || released {
@@ -938,7 +950,7 @@ impl TerminalApp {
         let copy_shortcut = Shortcut::new('c').ctrl().shift();
         let copy_selection = ui.shortcut_pressed(copy_shortcut);
         if copy_selection && let Some(selection) = self.selection {
-            let text = selection_text(self.parser.screen(), selection);
+            let text = selection_text(&mut self.parser, selection);
             if !text.is_empty() {
                 ui.copy_text(text);
             }
@@ -1371,37 +1383,40 @@ fn draw_selection(
     cell_width: f32,
     cell_height: f32,
     color: Color,
+    scrollback: usize,
 ) {
     if rows == 0 || columns == 0 {
         return;
     }
-    let (mut start, mut end) = selection.bounds();
-    start.row = start.row.min((rows - 1) as u16);
-    start.column = start.column.min((columns - 1) as u16);
-    end.row = end.row.min((rows - 1) as u16);
-    end.column = end.column.min((columns - 1) as u16);
-    let first_row = usize::from(start.row);
-    let last_row = usize::from(end.row);
+    let (start, end) = selection.bounds();
+    let start_row = start.row.saturating_add(scrollback as isize);
+    let end_row = end.row.saturating_add(scrollback as isize);
+    if end_row < 0 || start_row >= rows as isize {
+        return;
+    }
+    let first_row = start_row.max(0) as usize;
+    let last_row = end_row.min((rows - 1) as isize) as usize;
+    let start_column = usize::from(start.column).min(columns - 1);
     for row in first_row..=last_row {
-        let start_column = if row == first_row {
-            usize::from(start.column)
+        let first_column = if row as isize == start_row {
+            start_column
         } else {
             0
         };
-        let end_column = if row == last_row {
-            usize::from(end.column).saturating_add(1)
+        let final_column = if row as isize == end_row {
+            usize::from(end.column.min((columns - 1) as u16)).saturating_add(1)
         } else {
             columns
         }
         .min(columns);
-        if start_column >= end_column {
+        if first_column >= final_column {
             continue;
         }
         painter.rect(
             Rect::new(
-                start_column as f32 * cell_width,
+                first_column as f32 * cell_width,
                 row as f32 * cell_height,
-                (end_column - start_column) as f32 * cell_width,
+                (final_column - first_column) as f32 * cell_width,
                 cell_height,
             ),
             color.alpha(0.3),
@@ -1435,32 +1450,40 @@ fn draw_search_match(
     );
 }
 
-fn selection_text(screen: &vt100::Screen, selection: CellSelection) -> String {
-    let (screen_rows, screen_columns) = screen.size();
+fn selection_text(parser: &mut vt100::Parser, selection: CellSelection) -> String {
+    let (screen_rows, screen_columns) = parser.screen().size();
     if screen_rows == 0 || screen_columns == 0 {
         return String::new();
     }
-    let (mut start, mut end) = selection.bounds();
-    start.row = start.row.min(screen_rows - 1);
-    start.column = start.column.min(screen_columns - 1);
-    end.row = end.row.min(screen_rows - 1);
-    end.column = end.column.min(screen_columns - 1);
+    let previous_scrollback = parser.screen().scrollback();
+    let (start, end) = selection.bounds();
+    let start_column = start.column.min(screen_columns - 1);
+    let end_column = end.column.min(screen_columns - 1);
+
     let mut lines = Vec::new();
 
     for row in start.row..=end.row {
+        let scrollback = if row < 0 { row.unsigned_abs() } else { 0 };
+        parser.screen_mut().set_scrollback(scrollback);
+        let screen_row = if row < 0 {
+            0
+        } else {
+            row.min(isize::from(screen_rows - 1)) as u16
+        };
+        let screen = parser.screen();
         let first_column = if row == start.row {
-            start.column
+            start_column
         } else {
             0
         };
         let final_column = if row == end.row {
-            end.column
+            end_column
         } else {
             screen_columns - 1
         };
         let mut line = String::new();
         for column in first_column..=final_column {
-            let Some(cell) = screen.cell(row, column) else {
+            let Some(cell) = screen.cell(screen_row, column) else {
                 line.push(' ');
                 continue;
             };
@@ -1475,6 +1498,7 @@ fn selection_text(screen: &vt100::Screen, selection: CellSelection) -> String {
         }
         lines.push(line.trim_end().to_owned());
     }
+    parser.screen_mut().set_scrollback(previous_scrollback);
     lines.join("\n")
 }
 
@@ -1895,16 +1919,15 @@ mod tests {
     fn selection_copies_inclusive_cells_across_rows() {
         let mut parser = vt100::Parser::new(2, 8, 0);
         parser.process(b"one\r\n two");
-        let screen = parser.screen();
         let selection = CellSelection {
             anchor: CellPosition { row: 0, column: 1 },
             focus: CellPosition { row: 1, column: 3 },
         };
 
-        assert_eq!(selection_text(screen, selection), "ne\n two");
+        assert_eq!(selection_text(&mut parser, selection), "ne\n two");
         assert_eq!(
             selection_text(
-                screen,
+                &mut parser,
                 CellSelection {
                     anchor: selection.focus,
                     focus: selection.anchor,
@@ -1912,6 +1935,20 @@ mod tests {
             ),
             "ne\n two"
         );
+    }
+
+    #[test]
+    fn selection_copies_across_scrollback_rows_and_restores_view() {
+        let mut parser = vt100::Parser::new(2, 8, 10);
+        parser.process(b"zero\r\none\r\ntwo\r\nthree");
+        parser.screen_mut().set_scrollback(1);
+        let selection = CellSelection {
+            anchor: CellPosition { row: -1, column: 0 },
+            focus: CellPosition { row: 0, column: 2 },
+        };
+
+        assert_eq!(selection_text(&mut parser, selection), "one\ntwo");
+        assert_eq!(parser.screen().scrollback(), 1);
     }
 
     #[test]
