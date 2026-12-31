@@ -1,6 +1,6 @@
 [package]
-name = "procterm"
-version = "0.1.5"
+name = "bubbletty"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.89"
 description = "A lightweight, CPU-rendered terminal emulator"

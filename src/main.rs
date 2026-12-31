@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     let config = Config::load(config_path.as_deref()).context("loading configuration")?;
     let config_path = config_path.or_else(Config::default_path);
     let borderless = cfg!(any(target_os = "linux", target_os = "windows"));
-    let mut options = Options::new("procterm")
+    let mut options = Options::new("bubbletty")
         .size(960, 600)
         .appearance(Appearance::Dark)
         .decorations(!borderless)
@@ -37,5 +37,5 @@ fn main() -> Result<()> {
     }
     let app = TerminalApp::new(config, debug, borderless, config_path)?;
 
-    cpui::run(options, app).context("running procterm")
+    cpui::run(options, app).context("running bubbletty")
 }

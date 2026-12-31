@@ -11,7 +11,7 @@ use wayland_client::globals::{BindError, GlobalListContents, registry_queue_init
 #[cfg(target_os = "linux")]
 use wayland_client::protocol::{wl_registry::WlRegistry, wl_surface::WlSurface};
 #[cfg(target_os = "linux")]
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
 #[cfg(target_os = "linux")]
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 #[cfg(target_os = "linux")]
@@ -256,7 +256,7 @@ impl WaylandBlur {
         let (globals, queue) = registry_queue_init::<BlurDispatch>(&connection)
             .context("reading Wayland compositor globals for blur")?;
         let queue_handle = queue.handle();
-        let manager = match globals.bind(&queue_handle, 1..=1, ()) {
+        let manager: OrgKdeKwinBlurManager = match globals.bind(&queue_handle, 1..=1, ()) {
             Ok(manager) => manager,
             Err(BindError::NotPresent) => return Ok(None),
             Err(error) => return Err(error).context("binding the KDE Wayland blur manager"),

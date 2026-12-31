@@ -420,6 +420,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "bubbletty"
+version = "0.1.6"
+dependencies = [
+ "anyhow",
+ "cpui",
+ "directories",
+ "portable-pty",
+ "serde",
+ "toml",
+ "vt100",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols-plasma",
+ "windows-sys 0.59.0",
+ "x11rb",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1854,24 +1872,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "procterm"
-version = "0.1.5"
-dependencies = [
- "anyhow",
- "cpui",
- "directories",
- "portable-pty",
- "serde",
- "toml",
- "vt100",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols-plasma",
- "windows-sys 0.59.0",
- "x11rb",
 ]
 
 [[package]]

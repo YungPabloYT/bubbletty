@@ -1,6 +1,6 @@
-# Created automatically on first run. Edit this file to customize Procterm.
-# Linux: ~/.config/procterm/config.toml
-# Windows: %APPDATA%\procterm\config.toml
+# Created automatically on first run. Edit this file to customize bubbletty.
+# Linux: ~/.config/bubbletty/config.toml
+# Windows: %APPDATA%\bubbletty\config.toml
 
 # shell = "/usr/bin/fish"
 # shell_args = ["-l"]

@@ -278,7 +278,7 @@ fn parse_color(value: &str) -> Result<Color> {
 }
 
 fn default_config_path() -> Option<PathBuf> {
-    BaseDirs::new().map(|dirs| dirs.config_dir().join("procterm").join("config.toml"))
+    BaseDirs::new().map(|dirs| dirs.config_dir().join("bubbletty").join("config.toml"))
 }
 
 fn ensure_default_config(path: &Path) -> Result<()> {
@@ -312,7 +312,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system clock is after Unix epoch")
             .as_nanos();
-        let directory = std::env::temp_dir().join(format!("procterm-config-{unique}"));
+        let directory = std::env::temp_dir().join(format!("bubbletty-config-{unique}"));
         let path = directory.join("config.toml");
 
         ensure_default_config(&path).expect("create default config");

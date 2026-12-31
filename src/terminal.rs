@@ -542,7 +542,7 @@ impl TerminalApp {
         }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
-        command.env("TERM_PROGRAM", "procterm");
+        command.env("TERM_PROGRAM", "bubbletty");
         for (key, value) in &config.env {
             command.env(key, value);
         }
@@ -1219,7 +1219,7 @@ fn spawn_reader(
     waker: Arc<Mutex<Option<Waker>>>,
 ) {
     thread::Builder::new()
-        .name("procterm-pty-reader".into())
+        .name("bubbletty-pty-reader".into())
         .spawn(move || {
             let mut buffer = [0_u8; 8192];
             loop {
@@ -1264,7 +1264,7 @@ fn spawn_child_monitor(
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     thread::Builder::new()
-        .name("procterm-child-monitor".into())
+        .name("bubbletty-child-monitor".into())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let result = child
@@ -1310,7 +1310,7 @@ fn spawn_config_monitor(
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     thread::Builder::new()
-        .name("procterm-config-monitor".into())
+        .name("bubbletty-config-monitor".into())
         .spawn(move || {
             let mut previous = config_file_state(&path);
             while !stop.load(Ordering::Relaxed) {
