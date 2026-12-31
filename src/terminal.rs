@@ -171,6 +171,50 @@ fn glyph_fills_cell_width(glyph: SpecialGlyph) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn draw_windows_tilde(
+    painter: &mut cpui::Painter<'_>,
+    x: f32,
+    y: f32,
+    cell_width: f32,
+    cell_height: f32,
+    color: Color,
+) {
+    const CENTERS: [f32; 11] = [
+        0.50, 0.54, 0.58, 0.56, 0.51, 0.45, 0.41, 0.40, 0.44, 0.49, 0.51,
+    ];
+    let width = cell_width * 0.12;
+    let step = cell_width * 0.082;
+    let thickness = (cell_height * 0.07).max(1.0);
+    for (index, center) in CENTERS.into_iter().enumerate() {
+        painter.rect(
+            Rect::new(
+                x + cell_width * 0.06 + index as f32 * step,
+                y + cell_height * center - thickness / 2.0,
+                width,
+                thickness,
+            ),
+            color,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn windows_shift_backtick_just_pressed(shift: bool, was_down: &mut bool) -> bool {
+    let key_down =
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0xC0) < 0 };
+    let pressed = shift && key_down && !*was_down;
+    *was_down = key_down;
+    pressed
+}
+
+#[cfg(any(windows, test))]
+fn append_tilde_if_missing(text: &mut String, key_pressed: bool) {
+    if key_pressed && !text.contains('~') {
+        text.push('~');
+    }
+}
+
 fn search_scrollback(parser: &mut vt100::Parser, query: &str) -> Vec<SearchMatch> {
     let query = query
         .chars()
@@ -466,6 +510,8 @@ pub struct TerminalApp {
     cursor_trail: VecDeque<CursorTrail>,
     search: SearchState,
     native_backdrop: NativeBackdrop,
+    #[cfg(windows)]
+    shift_backtick_down: bool,
 }
 
 impl TerminalApp {
@@ -553,6 +599,8 @@ impl TerminalApp {
             cursor_trail: VecDeque::new(),
             search: SearchState::default(),
             native_backdrop: NativeBackdrop::default(),
+            #[cfg(windows)]
+            shift_backtick_down: false,
         })
     }
 
@@ -897,8 +945,17 @@ impl TerminalApp {
         }
 
         let text = ui.input().text.clone();
-        let mut sent_input = !text.is_empty();
+        #[cfg(windows)]
+        let text = {
+            let mut text = text;
+            let shift = ui.input().shift;
+            let key_pressed =
+                windows_shift_backtick_just_pressed(shift, &mut self.shift_backtick_down);
+            append_tilde_if_missing(&mut text, key_pressed);
+            text
+        };
         self.send(text.as_bytes());
+        let mut sent_input = !text.is_empty();
         let screen = self.parser.screen();
         let application_cursor = screen.application_cursor();
         let keys = [
@@ -1573,6 +1630,22 @@ fn draw_row(
             foreground
         };
         painter.text(font, (x, y), text, foreground);
+        #[cfg(windows)]
+        for cell_column in start..column {
+            if screen
+                .cell(row, cell_column)
+                .is_some_and(|cell| cell.contents() == "~")
+            {
+                draw_windows_tilde(
+                    painter,
+                    f32::from(cell_column) * cell_width,
+                    y,
+                    cell_width,
+                    cell_height,
+                    foreground,
+                );
+            }
+        }
         if underline {
             painter.line(
                 (x, y + cell_height - 1.0),
@@ -1644,7 +1717,7 @@ mod tests {
         CellPosition, CellSelection, DsrRequest, DsrScanner, GLYPH_EDGE_OVERLAP, Rect,
         SpecialGlyph, clear_terminal_scrollback, joined_glyph_rect, joined_horizontal_line_rect,
         scrollback_rows, search_scrollback, selection_text, special_glyph, special_glyph_at,
-        url_at, valid_http_url,
+        append_tilde_if_missing, url_at, urls_in_row, valid_http_url,
     };
 
     #[test]
@@ -1683,6 +1756,26 @@ mod tests {
             Some(SpecialGlyph::HorizontalLine { thickness: 0.08 })
         );
         assert!(special_glyph("x").is_none());
+        let mut parser = vt100::Parser::new(1, 1, 0);
+        parser.process(b"~");
+        let tilde = parser.screen().cell(0, 0).expect("tilde cell");
+        assert_eq!(tilde.contents(), "~");
+        assert!(special_glyph_at(tilde).is_none());
+    }
+
+    #[test]
+    fn keyboard_tilde_fallback_does_not_duplicate_committed_text() {
+        let mut empty = String::new();
+        append_tilde_if_missing(&mut empty, true);
+        assert_eq!(empty, "~");
+
+        let mut committed = "~".to_owned();
+        append_tilde_if_missing(&mut committed, true);
+        assert_eq!(committed, "~");
+
+        let mut no_key = String::new();
+        append_tilde_if_missing(&mut no_key, false);
+        assert!(no_key.is_empty());
     }
 
     #[test]
