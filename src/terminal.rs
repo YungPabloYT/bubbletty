@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -38,8 +39,309 @@ struct CursorTrail {
     moved_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SearchMatch {
+    scrollback: usize,
+    row: u16,
+    start_column: u16,
+    end_column: u16,
+}
+
+#[derive(Default)]
+struct SearchState {
+    open: bool,
+    autofocus: bool,
+    query: String,
+    searched_query: String,
+    matches: Vec<SearchMatch>,
+    selected: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SpecialGlyph {
+    Block {
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+    },
+    HorizontalLine {
+        thickness: f32,
+    },
+    DoubleHorizontalLine {
+        thickness: f32,
+    },
+}
+
 const CURSOR_SMEAR_DURATION: Duration = Duration::from_millis(180);
 const CURSOR_SMEAR_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const GLYPH_EDGE_OVERLAP: f32 = 0.75;
+
+fn special_glyph(glyph: &str) -> Option<SpecialGlyph> {
+    let block = |left, top, width, height| {
+        Some(SpecialGlyph::Block {
+            left,
+            top,
+            width,
+            height,
+        })
+    };
+
+    match glyph {
+        "█" => block(0.0, 0.0, 1.0, 1.0),
+        "▉" => block(0.0, 0.0, 0.875, 1.0),
+        "▊" => block(0.0, 0.0, 0.75, 1.0),
+        "▋" => block(0.0, 0.0, 0.625, 1.0),
+        "▌" => block(0.0, 0.0, 0.5, 1.0),
+        "▍" => block(0.0, 0.0, 0.375, 1.0),
+        "▎" => block(0.0, 0.0, 0.25, 1.0),
+        "▏" => block(0.0, 0.0, 0.125, 1.0),
+        "▐" => block(0.5, 0.0, 0.5, 1.0),
+        "▀" => block(0.0, 0.0, 1.0, 0.5),
+        "▄" => block(0.0, 0.5, 1.0, 0.5),
+        "▔" => block(0.0, 0.0, 1.0, 0.125),
+        "▁" => block(0.0, 0.875, 1.0, 0.125),
+        "▂" => block(0.0, 0.75, 1.0, 0.25),
+        "▃" => block(0.0, 0.625, 1.0, 0.375),
+        "▅" => block(0.0, 0.375, 1.0, 0.625),
+        "▆" => block(0.0, 0.25, 1.0, 0.75),
+        "▇" => block(0.0, 0.125, 1.0, 0.875),
+        "-" => Some(SpecialGlyph::HorizontalLine { thickness: 0.04 }),
+        "─" => Some(SpecialGlyph::HorizontalLine { thickness: 0.08 }),
+        "━" => Some(SpecialGlyph::HorizontalLine { thickness: 0.2 }),
+        "=" | "═" => Some(SpecialGlyph::DoubleHorizontalLine { thickness: 0.08 }),
+        _ => None,
+    }
+}
+
+fn special_glyph_at(cell: &vt100::Cell) -> Option<SpecialGlyph> {
+    if cell.is_wide_continuation() {
+        None
+    } else {
+        special_glyph(cell.contents())
+    }
+}
+
+fn joined_glyph_rect(rect: Rect) -> Rect {
+    Rect::new(
+        rect.x - GLYPH_EDGE_OVERLAP,
+        rect.y - GLYPH_EDGE_OVERLAP,
+        rect.w + GLYPH_EDGE_OVERLAP * 2.0,
+        rect.h + GLYPH_EDGE_OVERLAP * 2.0,
+    )
+}
+
+fn joined_horizontal_line_rect(rect: Rect) -> Rect {
+    Rect::new(
+        rect.x - GLYPH_EDGE_OVERLAP,
+        rect.y,
+        rect.w + GLYPH_EDGE_OVERLAP * 2.0,
+        rect.h,
+    )
+}
+
+fn special_glyph_color(
+    cell: &vt100::Cell,
+    colors: TerminalColors,
+) -> Color {
+    let color = colors.from_terminal_color(
+        if cell.inverse() {
+            cell.bgcolor()
+        } else {
+            cell.fgcolor()
+        },
+        colors.foreground,
+    );
+    if cell.dim() {
+        Color {
+            r: color.r * 0.65,
+            g: color.g * 0.65,
+            b: color.b * 0.65,
+            a: color.a,
+        }
+    } else {
+        color
+    }
+}
+
+fn glyph_fills_cell_width(glyph: SpecialGlyph) -> bool {
+    match glyph {
+        SpecialGlyph::Block { left, width, .. } => left == 0.0 && width == 1.0,
+        SpecialGlyph::HorizontalLine { .. } | SpecialGlyph::DoubleHorizontalLine { .. } => true,
+    }
+}
+
+fn search_scrollback(parser: &mut vt100::Parser, query: &str) -> Vec<SearchMatch> {
+    let query = query
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect::<Vec<_>>();
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    let (rows, columns) = parser.screen().size();
+    let previous_scrollback = parser.screen().scrollback();
+    parser.screen_mut().set_scrollback(usize::MAX);
+    let mut scrollback = parser.screen().scrollback();
+    let mut matches = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    loop {
+        parser.screen_mut().set_scrollback(scrollback);
+        let screen = parser.screen();
+        for row in 0..rows {
+            let mut characters = Vec::new();
+            for column in 0..columns {
+                let Some(cell) = screen.cell(row, column) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                if cell.has_contents() {
+                    for character in cell.contents().chars() {
+                        for folded in character.to_lowercase() {
+                            characters.push((folded, column));
+                        }
+                    }
+                } else {
+                    characters.push((' ', column));
+                }
+            }
+
+            if characters.len() < query.len() {
+                continue;
+            }
+            for start in 0..=characters.len().saturating_sub(query.len()) {
+                let end = start + query.len();
+                if characters[start..end]
+                    .iter()
+                    .map(|(character, _)| *character)
+                    .eq(query.iter().copied())
+                {
+                    let line_position = row as isize - scrollback as isize;
+                    let range = (
+                        line_position,
+                        characters[start].1,
+                        characters[end - 1].1.saturating_add(1),
+                    );
+                    if !seen.insert(range) {
+                        continue;
+                    }
+                    matches.push(SearchMatch {
+                        scrollback,
+                        row,
+                        start_column: characters[start].1,
+                        end_column: characters[end - 1].1.saturating_add(1),
+                    });
+                }
+            }
+        }
+
+        if scrollback == 0 {
+            break;
+        }
+        scrollback = scrollback.saturating_sub(usize::from(rows).max(1));
+    }
+
+    parser.screen_mut().set_scrollback(previous_scrollback);
+    matches
+}
+
+fn url_at(screen: &vt100::Screen, row: u16, column: u16) -> Option<String> {
+    let (_, columns) = screen.size();
+    let mut characters = Vec::new();
+    for current_column in 0..columns {
+        let cell = screen.cell(row, current_column)?;
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        if cell.has_contents() {
+            characters.extend(
+                cell.contents()
+                    .chars()
+                    .map(|character| (character, current_column)),
+            );
+        } else {
+            characters.push((' ', current_column));
+        }
+    }
+
+    let mut index = 0;
+    while index < characters.len() {
+        while index < characters.len() && characters[index].0.is_whitespace() {
+            index += 1;
+        }
+        let start = index;
+        while index < characters.len() && !characters[index].0.is_whitespace() {
+            index += 1;
+        }
+        if start == index {
+            continue;
+        }
+
+        let token = characters[start..index]
+            .iter()
+            .map(|(character, _)| *character)
+            .collect::<String>();
+        let Some(url_start) = token
+            .find("https://")
+            .or_else(|| token.find("http://"))
+        else {
+            continue;
+        };
+        let candidate = token[url_start..].trim_end_matches(|character: char| {
+            matches!(character, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\'' | '"')
+        });
+        if candidate.is_empty() {
+            continue;
+        }
+        let start_index = start + token[..url_start].chars().count();
+        let end_index = start_index + candidate.chars().count() - 1;
+        let start_cell = characters[start_index].1;
+        let end_cell = characters[end_index].1;
+        if column >= start_cell && column <= end_cell && valid_http_url(candidate) {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn valid_http_url(url: &str) -> bool {
+    if url
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+        || url.contains('\\')
+    {
+        return false;
+    }
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|host_and_path| host_and_path.split(['/', '?', '#']).next())
+        .is_some_and(|authority| !authority.is_empty())
+}
+
+fn open_url(url: &str) -> Result<()> {
+    if !valid_http_url(url) {
+        anyhow::bail!("only valid HTTP and HTTPS URLs can be opened");
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        #[cfg(windows)]
+        let mut command = Command::new("explorer.exe");
+        #[cfg(target_os = "linux")]
+        let mut command = Command::new("xdg-open");
+        command
+            .arg(url)
+            .spawn()
+            .context("starting the default browser")?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    anyhow::bail!("URL opening is only supported on Windows and Linux")
+}
 
 impl CellSelection {
     fn bounds(self) -> (CellPosition, CellPosition) {
@@ -49,6 +351,15 @@ impl CellSelection {
             (self.focus, self.anchor)
         }
     }
+}
+
+fn clear_terminal_scrollback(parser: &mut vt100::Parser, scrollback: usize) {
+    parser.screen_mut().set_scrollback(0);
+    let (rows, columns) = parser.screen().size();
+    let state = parser.screen().state_formatted();
+    let mut cleared = vt100::Parser::new(rows, columns, scrollback);
+    cleared.process(&state);
+    *parser = cleared;
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +400,7 @@ struct ConfigFileState {
 enum DsrRequest {
     Status,
     CursorPosition,
+    ClearScrollback,
 }
 
 #[derive(Default)]
@@ -108,6 +420,8 @@ impl DsrScanner {
                     Some(DsrRequest::Status)
                 } else if sequence == b"\x1b[6n" {
                     Some(DsrRequest::CursorPosition)
+                } else if sequence == b"\x1b[3J" {
+                    Some(DsrRequest::ClearScrollback)
                 } else {
                     None
                 }
@@ -140,6 +454,7 @@ pub struct TerminalApp {
     selecting: bool,
     scroll_remainder: f32,
     cursor_trail: VecDeque<CursorTrail>,
+    search: SearchState,
 }
 
 impl TerminalApp {
@@ -165,9 +480,15 @@ impl TerminalApp {
         for arg in args {
             command.arg(arg);
         }
+        if let Some(working_directory) = &config.working_directory {
+            command.cwd(working_directory);
+        }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "procterm");
+        for (key, value) in &config.env {
+            command.env(key, value);
+        }
         let child = pair
             .slave
             .spawn_command(command)
@@ -219,6 +540,7 @@ impl TerminalApp {
             selecting: false,
             scroll_remainder: 0.0,
             cursor_trail: VecDeque::new(),
+            search: SearchState::default(),
         })
     }
 
@@ -255,12 +577,61 @@ impl TerminalApp {
         }
     }
 
+    fn clear_scrollback(&mut self) {
+        clear_terminal_scrollback(&mut self.parser, self.config.scrollback);
+        self.selection = None;
+        self.selecting = false;
+        self.scroll_remainder = 0.0;
+        self.cursor_trail.clear();
+    }
+
+    fn refresh_search(&mut self) {
+        if self.search.query == self.search.searched_query {
+            return;
+        }
+
+        self.search.searched_query.clone_from(&self.search.query);
+        self.search.matches = search_scrollback(&mut self.parser, &self.search.query);
+        self.search.selected = (!self.search.matches.is_empty()).then_some(0);
+        if let Some(selected) = self.search.selected {
+            self.parser
+                .screen_mut()
+                .set_scrollback(self.search.matches[selected].scrollback);
+            self.scroll_remainder = 0.0;
+        }
+    }
+
+    fn navigate_search(&mut self, backwards: bool) {
+        if self.search.matches.is_empty() {
+            return;
+        }
+        let selected = self.search.selected.unwrap_or(0);
+        let next = if backwards {
+            if selected == 0 {
+                self.search.matches.len() - 1
+            } else {
+                selected - 1
+            }
+        } else {
+            (selected + 1) % self.search.matches.len()
+        };
+        self.search.selected = Some(next);
+        self.parser
+            .screen_mut()
+            .set_scrollback(self.search.matches[next].scrollback);
+        self.scroll_remainder = 0.0;
+    }
+
     fn render_terminal(&mut self, ui: &mut Ui<'_>) -> cpui::Response {
         let font_size = self.config.font_size;
         let font = Font::mono(font_size);
         let parser = &self.parser;
         let colors = self.colors;
         let selection = self.selection;
+        let active_search_match = self
+            .search
+            .selected
+            .and_then(|selected| self.search.matches.get(selected).copied());
         let show_cursor = parser.screen().scrollback() == 0;
         let now = Instant::now();
         let smear_enabled = self.config.theme.cursor_smear;
@@ -304,6 +675,19 @@ impl TerminalApp {
                         cell_width,
                         cell_height,
                         colors,
+                    );
+                }
+
+                if let Some(found) = active_search_match
+                    && found.scrollback == parser.screen().scrollback()
+                {
+                    draw_search_match(
+                        p,
+                        found,
+                        visible_rows,
+                        visible_columns,
+                        cell_width,
+                        cell_height,
                     );
                 }
 
@@ -380,6 +764,7 @@ impl TerminalApp {
             ui.request_repaint_after(CURSOR_SMEAR_FRAME_INTERVAL);
         }
 
+        let mut clicked_url = None;
         if let Some((cell_width, cell_height, rows, columns)) = geometry
             && rows > 0
             && columns > 0
@@ -391,7 +776,7 @@ impl TerminalApp {
                 rows,
                 columns,
             };
-            let (pressed, down, released, pointer, scroll) = {
+            let (pressed, down, released, pointer, scroll, command_held) = {
                 let input = ui.input();
                 (
                     input.pressed,
@@ -399,10 +784,15 @@ impl TerminalApp {
                     input.released,
                     input.pointer,
                     input.scroll,
+                    input.command,
                 )
             };
 
-            if pressed
+            if pressed && response.hovered() && command_held {
+                if let Some(position) = pointer.and_then(|at| geometry.cell_at(at, false)) {
+                    clicked_url = url_at(self.parser.screen(), position.row, position.column);
+                }
+            } else if pressed
                 && response.hovered()
                 && let Some(position) = pointer.and_then(|at| geometry.cell_at(at, false))
             {
@@ -448,10 +838,44 @@ impl TerminalApp {
             }
         }
 
+        if let Some(url) = clicked_url
+            && let Err(error) = open_url(&url)
+        {
+            self.status = Some(format!("Could not open URL: {error:#}"));
+        }
+
         response
     }
 
     fn handle_input(&mut self, ui: &mut Ui<'_>) {
+        let open_search = Shortcut::new('f').ctrl().shift();
+        if !self.search.open && ui.shortcut_pressed(open_search) {
+            self.search.open = true;
+            self.search.autofocus = true;
+            self.search.query.clear();
+            self.search.searched_query.clear();
+            self.search.matches.clear();
+            self.search.selected = None;
+            return;
+        }
+        if self.search.open {
+            if ui.key_pressed(Key::Escape) {
+                self.search.open = false;
+                return;
+            }
+            if ui.shortcut_pressed(Shortcut::new(Key::F3).shift())
+                || ui.shortcut_pressed(Shortcut::new(Key::Enter).shift())
+            {
+                self.navigate_search(true);
+                return;
+            }
+            if ui.key_pressed(Key::F3) || ui.key_pressed(Key::Enter) {
+                self.navigate_search(false);
+                return;
+            }
+            return;
+        }
+
         let copy_shortcut = Shortcut::new('c').ctrl().shift();
         let copy_selection = ui.shortcut_pressed(copy_shortcut);
         if copy_selection && let Some(selection) = self.selection {
@@ -467,47 +891,52 @@ impl TerminalApp {
         let screen = self.parser.screen();
         let application_cursor = screen.application_cursor();
         let keys = [
-            (Key::Enter, b"\r".as_slice()),
-            (Key::Backspace, b"\x7f"),
-            (Key::Delete, b"\x1b[3~"),
-            (Key::Insert, b"\x1b[2~"),
-            (Key::Tab, b"\t"),
-            (Key::Escape, b"\x1b"),
-            (Key::Up, if application_cursor { b"\x1bOA" } else { b"\x1b[A" }),
-            (Key::Down, if application_cursor { b"\x1bOB" } else { b"\x1b[B" }),
-            (Key::Right, if application_cursor { b"\x1bOC" } else { b"\x1b[C" }),
-            (Key::Left, if application_cursor { b"\x1bOD" } else { b"\x1b[D" }),
-            (Key::WordRight, b"\x1b[1;5C"),
-            (Key::WordLeft, b"\x1b[1;5D"),
-            (Key::Home, b"\x1b[H"),
-            (Key::End, b"\x1b[F"),
-            (Key::PageUp, b"\x1b[5~"),
-            (Key::PageDown, b"\x1b[6~"),
-            (Key::Copy, b"\x03"),
-            (Key::Cut, b"\x18"),
-            (Key::Undo, b"\x1a"),
-            (Key::Redo, b"\x1a"),
-            (Key::SelectAll, b"\x01"),
-            (Key::F1, b"\x1bOP"),
-            (Key::F2, b"\x1bOQ"),
-            (Key::F3, b"\x1bOR"),
-            (Key::F4, b"\x1bOS"),
-            (Key::F5, b"\x1b[15~"),
-            (Key::F6, b"\x1b[17~"),
-            (Key::F7, b"\x1b[18~"),
-            (Key::F8, b"\x1b[19~"),
-            (Key::F9, b"\x1b[20~"),
-            (Key::F10, b"\x1b[21~"),
-            (Key::F11, b"\x1b[23~"),
-            (Key::F12, b"\x1b[24~"),
+            (Key::Enter, "enter", b"\r".as_slice()),
+            (Key::Backspace, "backspace", b"\x7f"),
+            (Key::Delete, "delete", b"\x1b[3~"),
+            (Key::Insert, "insert", b"\x1b[2~"),
+            (Key::Tab, "tab", b"\t"),
+            (Key::Escape, "escape", b"\x1b"),
+            (Key::Up, "up", if application_cursor { b"\x1bOA" } else { b"\x1b[A" }),
+            (Key::Down, "down", if application_cursor { b"\x1bOB" } else { b"\x1b[B" }),
+            (Key::Right, "right", if application_cursor { b"\x1bOC" } else { b"\x1b[C" }),
+            (Key::Left, "left", if application_cursor { b"\x1bOD" } else { b"\x1b[D" }),
+            (Key::WordRight, "ctrl+right", b"\x1b[1;5C"),
+            (Key::WordLeft, "ctrl+left", b"\x1b[1;5D"),
+            (Key::Home, "home", b"\x1b[H"),
+            (Key::End, "end", b"\x1b[F"),
+            (Key::PageUp, "page_up", b"\x1b[5~"),
+            (Key::PageDown, "page_down", b"\x1b[6~"),
+            (Key::Copy, "ctrl+c", b"\x03"),
+            (Key::Cut, "ctrl+x", b"\x18"),
+            (Key::Undo, "ctrl+z", b"\x1a"),
+            (Key::Redo, "ctrl+y", b"\x1a"),
+            (Key::SelectAll, "ctrl+a", b"\x01"),
+            (Key::F1, "f1", b"\x1bOP"),
+            (Key::F2, "f2", b"\x1bOQ"),
+            (Key::F3, "f3", b"\x1bOR"),
+            (Key::F4, "f4", b"\x1bOS"),
+            (Key::F5, "f5", b"\x1b[15~"),
+            (Key::F6, "f6", b"\x1b[17~"),
+            (Key::F7, "f7", b"\x1b[18~"),
+            (Key::F8, "f8", b"\x1b[19~"),
+            (Key::F9, "f9", b"\x1b[20~"),
+            (Key::F10, "f10", b"\x1b[21~"),
+            (Key::F11, "f11", b"\x1b[23~"),
+            (Key::F12, "f12", b"\x1b[24~"),
         ];
-        for (key, sequence) in keys {
+        for (key, name, default_sequence) in keys {
             if key == Key::Copy && copy_selection {
                 continue;
             }
             if ui.key_pressed(key) {
                 sent_input = true;
-                self.send(sequence);
+                let sequence = self
+                    .config
+                    .keybindings
+                    .get(name)
+                    .map_or_else(|| default_sequence.to_vec(), |value| value.as_bytes().to_vec());
+                self.send(&sequence);
             }
         }
 
@@ -517,10 +946,18 @@ impl TerminalApp {
             }
             if ui.shortcut_pressed(Shortcut::new(letter).ctrl()) {
                 sent_input = true;
-                self.send(&[control]);
+                let chord = format!("ctrl+{letter}");
+                let sequence = self
+                    .config
+                    .keybindings
+                    .get(&chord)
+                    .map_or_else(|| vec![control], |value| value.as_bytes().to_vec());
+                self.send(&sequence);
             }
         }
         if sent_input {
+            self.parser.screen_mut().set_scrollback(0);
+            self.scroll_remainder = 0.0;
             self.selection = None;
             ui.request_repaint();
         }
@@ -529,7 +966,9 @@ impl TerminalApp {
 
 impl App for TerminalApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        ui.clear_focus();
+        if !self.search.open {
+            ui.clear_focus();
+        }
         let mut drag_bar_background = self.colors.background;
         drag_bar_background.a = drag_bar_background.a.max(0.01);
 
@@ -547,6 +986,25 @@ impl App for TerminalApp {
             }
 
             ui.column().fill().children(|ui| {
+                if self.search.open {
+                    let input = ui
+                        .text_input(&mut self.search.query)
+                        .placeholder("Search scrollback (Enter: next, Esc: close)");
+                    if self.search.autofocus {
+                        input.autofocus();
+                        self.search.autofocus = false;
+                    } else {
+                        drop(input);
+                    }
+                    self.refresh_search();
+                    if !self.search.query.is_empty() {
+                        let result = self.search.selected.map_or_else(
+                            || format!("No matches for {:?}", self.search.query),
+                            |selected| format!("Match {} of {}", selected + 1, self.search.matches.len()),
+                        );
+                        ui.text(result).text_sm().muted();
+                    }
+                }
                 if self.debug || self.status.is_some() {
                     ui.text(self.status.as_deref().map_or_else(
                         || {
@@ -596,6 +1054,9 @@ impl App for TerminalApp {
                             self.cursor_trail.pop_front();
                         }
                     }
+                    if requests.contains(&DsrRequest::ClearScrollback) {
+                        self.clear_scrollback();
+                    }
                     for request in requests {
                         match request {
                             DsrRequest::Status => self.send(b"\x1b[0n"),
@@ -604,6 +1065,7 @@ impl App for TerminalApp {
                                 let response = format!("\x1b[{};{}R", row + 1, column + 1);
                                 self.send(response.as_bytes());
                             }
+                            DsrRequest::ClearScrollback => {}
                         }
                     }
                 }
@@ -856,6 +1318,32 @@ fn draw_selection(
     }
 }
 
+fn draw_search_match(
+    painter: &mut cpui::Painter<'_>,
+    found: SearchMatch,
+    visible_rows: usize,
+    visible_columns: usize,
+    cell_width: f32,
+    cell_height: f32,
+) {
+    if usize::from(found.row) >= visible_rows || usize::from(found.start_column) >= visible_columns
+    {
+        return;
+    }
+    let end = usize::from(found.end_column).min(visible_columns);
+    let width = (end.saturating_sub(usize::from(found.start_column)) as f32 * cell_width)
+        .max(cell_width);
+    painter.rect(
+        Rect::new(
+            f32::from(found.start_column) * cell_width,
+            f32::from(found.row) * cell_height,
+            width,
+            cell_height,
+        ),
+        Color::hex(0xf4bf75).alpha(0.45),
+    );
+}
+
 fn selection_text(screen: &vt100::Screen, selection: CellSelection) -> String {
     let (screen_rows, screen_columns) = screen.size();
     if screen_rows == 0 || screen_columns == 0 {
@@ -914,6 +1402,76 @@ fn draw_row(
         let Some(first) = screen.cell(row, column) else {
             break;
         };
+        if let Some(glyph) = special_glyph_at(first) {
+            let color = special_glyph_color(first, colors);
+            let start = column;
+            let mut end = column + 1;
+            if glyph_fills_cell_width(glyph) {
+                while end < columns {
+                    let Some(cell) = screen.cell(row, end) else {
+                        break;
+                    };
+                    if cell.is_wide_continuation()
+                        || special_glyph(cell.contents()) != Some(glyph)
+                        || special_glyph_color(cell, colors) != color
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+            }
+            let cell_x = f32::from(start) * cell_width;
+            let cell_y = f32::from(row) * cell_height;
+            let run_width = f32::from(end - start) * cell_width;
+            match glyph {
+                SpecialGlyph::Block {
+                    left,
+                    top,
+                    width,
+                    height,
+                } => painter.rect(
+                    joined_glyph_rect(Rect::new(
+                        cell_x + cell_width * left,
+                        cell_y + cell_height * top,
+                        run_width * width,
+                        cell_height * height,
+                    )),
+                    color,
+                ),
+                SpecialGlyph::HorizontalLine { thickness } => {
+                    let line_height = (cell_height * thickness).max(1.0);
+                    painter.rect(
+                        joined_horizontal_line_rect(Rect::new(
+                            cell_x,
+                            cell_y + (cell_height - line_height) / 2.0,
+                            run_width,
+                            line_height,
+                        )),
+                        color,
+                    );
+                }
+                SpecialGlyph::DoubleHorizontalLine { thickness } => {
+                    let line_height = (cell_height * thickness).max(1.0);
+                    let gap = line_height;
+                    for line_y in [
+                        cell_y + (cell_height - gap) / 2.0 - line_height,
+                        cell_y + (cell_height + gap) / 2.0,
+                    ] {
+                        painter.rect(
+                            joined_horizontal_line_rect(Rect::new(
+                                cell_x,
+                                line_y,
+                                run_width,
+                                line_height,
+                            )),
+                            color,
+                        );
+                    }
+                }
+            }
+            column = end;
+            continue;
+        }
         let inverse = first.inverse();
         let raw_fg = if inverse { first.bgcolor() } else { first.fgcolor() };
         let foreground = colors.from_terminal_color(raw_fg, colors.foreground);
@@ -928,6 +1486,9 @@ fn draw_row(
             let Some(cell) = screen.cell(row, column) else {
                 break;
             };
+            if special_glyph_at(cell).is_some() {
+                break;
+            }
             let cell_inverse = cell.inverse();
             let cell_fg = colors.from_terminal_color(
                 if cell_inverse { cell.bgcolor() } else { cell.fgcolor() },
@@ -1040,7 +1601,10 @@ fn draw_row_backgrounds(
 #[cfg(test)]
 mod tests {
     use super::{
-        CellPosition, CellSelection, DsrRequest, DsrScanner, scrollback_rows, selection_text,
+        CellPosition, CellSelection, DsrRequest, DsrScanner, GLYPH_EDGE_OVERLAP, Rect,
+        SpecialGlyph, clear_terminal_scrollback, joined_glyph_rect, joined_horizontal_line_rect,
+        scrollback_rows, search_scrollback, selection_text, special_glyph, special_glyph_at,
+        url_at, valid_http_url,
     };
 
     #[test]
@@ -1052,6 +1616,141 @@ mod tests {
             scanner.scan(b"6n\x1b[5n"),
             vec![DsrRequest::CursorPosition, DsrRequest::Status]
         );
+    }
+
+    #[test]
+    fn clear_scrollback_sequence_is_detected_across_reads() {
+        let mut scanner = DsrScanner::default();
+
+        assert!(scanner.scan(b"\x1b[3").is_empty());
+        assert_eq!(scanner.scan(b"J"), vec![DsrRequest::ClearScrollback]);
+    }
+
+    #[test]
+    fn block_and_line_glyphs_use_cell_filling_shapes() {
+        for glyph in ["█", "▀", "▄"] {
+            assert!(matches!(
+                special_glyph(glyph),
+                Some(SpecialGlyph::Block { .. })
+            ));
+        }
+        assert_eq!(
+            special_glyph("-"),
+            Some(SpecialGlyph::HorizontalLine { thickness: 0.04 })
+        );
+        assert_eq!(
+            special_glyph("─"),
+            Some(SpecialGlyph::HorizontalLine { thickness: 0.08 })
+        );
+        assert!(special_glyph("x").is_none());
+    }
+
+    #[test]
+    fn block_glyphs_after_text_are_recognized_as_separate_cells() {
+        let mut parser = vt100::Parser::new(1, 4, 0);
+        parser.process("a▀▄█".as_bytes());
+        let screen = parser.screen();
+
+        assert!(special_glyph_at(screen.cell(0, 0).expect("text cell")).is_none());
+        for column in 1..4 {
+            assert!(special_glyph_at(
+                screen.cell(0, column).expect("block glyph cell")
+            )
+            .is_some());
+        }
+    }
+
+    #[test]
+    fn scrollback_search_finds_case_insensitive_matches_without_changing_view() {
+        let mut parser = vt100::Parser::new(2, 12, 20);
+        parser.process(b"Needle\r\nmiddle\r\nneedle here\r\nlast");
+        parser.screen_mut().set_scrollback(1);
+
+        let matches = search_scrollback(&mut parser, "NEEDLE");
+
+        assert_eq!(matches.len(), 2);
+        assert_eq!(parser.screen().scrollback(), 1);
+        assert_ne!(matches[0].scrollback, matches[1].scrollback);
+    }
+
+    #[test]
+    fn ctrl_click_url_detection_trims_punctuation_and_rejects_other_schemes() {
+        let mut parser = vt100::Parser::new(1, 48, 0);
+        parser.process(b"Open https://example.com/path.");
+
+        assert_eq!(
+            url_at(parser.screen(), 0, 14),
+            Some("https://example.com/path".into())
+        );
+        parser.process(b"\r\nfile://example.com");
+        assert_eq!(url_at(parser.screen(), 0, 10), None);
+        assert!(!valid_http_url("https://?query"));
+        assert!(!valid_http_url("https://"));
+        assert!(valid_http_url("https://example.com/path"));
+    }
+
+    #[test]
+    fn parser_handles_documented_colors_alternate_screen_and_input_modes() {
+        let mut parser = vt100::Parser::new(2, 12, 10);
+        parser.process(b"\x1b[38;2;12;34;56mcolor\x1b[?1h\x1b[?2004h");
+
+        assert_eq!(
+            parser.screen().cell(0, 0).expect("colored cell").fgcolor(),
+            vt100::Color::Rgb(12, 34, 56)
+        );
+        assert!(parser.screen().application_cursor());
+        assert!(parser.screen().bracketed_paste());
+
+        parser.process(b"\x1b[?1049halternate");
+        assert!(parser.screen().alternate_screen());
+        assert_eq!(
+            parser.screen().cell(0, 0).expect("alternate-screen cell").contents(),
+            "a"
+        );
+
+        parser.process(b"\x1b[?1049l");
+        assert!(!parser.screen().alternate_screen());
+        assert_eq!(
+            parser.screen().cell(0, 0).expect("restored cell").contents(),
+            "c"
+        );
+    }
+
+    #[test]
+    fn joined_glyph_rectangles_overlap_to_hide_fractional_pixel_seams() {
+        let rect = joined_glyph_rect(Rect::new(10.0, 20.0, 8.0, 16.0));
+
+        assert_eq!(rect.x, 10.0 - GLYPH_EDGE_OVERLAP);
+        assert_eq!(rect.y, 20.0 - GLYPH_EDGE_OVERLAP);
+        assert_eq!(rect.w, 8.0 + GLYPH_EDGE_OVERLAP * 2.0);
+        assert_eq!(rect.h, 16.0 + GLYPH_EDGE_OVERLAP * 2.0);
+    }
+
+    #[test]
+    fn joined_horizontal_lines_overlap_only_at_their_ends() {
+        let rect = joined_horizontal_line_rect(Rect::new(10.0, 20.0, 8.0, 1.0));
+
+        assert_eq!(rect.x, 10.0 - GLYPH_EDGE_OVERLAP);
+        assert_eq!(rect.y, 20.0);
+        assert_eq!(rect.w, 8.0 + GLYPH_EDGE_OVERLAP * 2.0);
+        assert_eq!(rect.h, 1.0);
+    }
+
+    #[test]
+    fn clearing_scrollback_preserves_visible_state_and_input_modes() {
+        let mut parser = vt100::Parser::new(2, 8, 10);
+        parser.process(b"one\r\ntwo\r\nthree\x1b[?1h");
+        let screen = parser.screen();
+        assert!(screen.scrollback() > 0);
+        let cursor = screen.cursor_position();
+        let contents = screen.contents();
+        parser.screen_mut().set_scrollback(1);
+        clear_terminal_scrollback(&mut parser, 10);
+
+        assert_eq!(parser.screen().scrollback(), 0);
+        assert_eq!(parser.screen().cursor_position(), cursor);
+        assert!(parser.screen().application_cursor());
+        assert_eq!(parser.screen().contents(), contents);
     }
 
     #[test]

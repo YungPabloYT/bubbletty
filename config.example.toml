@@ -4,9 +4,17 @@
 
 # shell = "/usr/bin/fish"
 # shell_args = ["-l"]
+# working_directory = "."
 # font_family = "JetBrains Mono"
 font_size = 14.0
 scrollback = 10000
+
+# [env]
+# EDITOR = "nvim"
+
+# [keybindings]
+# up = "\u001b[A"
+# "ctrl+left" = "\u001b[1;5D"
 
 [theme]
 background = "#101318"

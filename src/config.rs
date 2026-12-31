@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,9 @@ use serde::Deserialize;
 pub struct Config {
     pub shell: Option<String>,
     pub shell_args: Vec<String>,
+    pub working_directory: Option<PathBuf>,
+    pub env: BTreeMap<String, String>,
+    pub keybindings: BTreeMap<String, String>,
     pub font_family: Option<String>,
     pub font_size: f32,
     pub scrollback: usize,
@@ -42,6 +46,9 @@ impl Default for Config {
         Self {
             shell: None,
             shell_args: Vec::new(),
+            working_directory: None,
+            env: BTreeMap::new(),
+            keybindings: BTreeMap::new(),
             font_family: None,
             font_size: 14.0,
             scrollback: 10_000,
@@ -114,6 +121,23 @@ impl Config {
         {
             bail!("shell must not be empty");
         }
+        if self
+            .working_directory
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            bail!("working_directory must not be empty");
+        }
+        if self
+            .env
+            .keys()
+            .any(|key| key.is_empty() || key.contains('=') || key.contains('\0'))
+        {
+            bail!("environment variable names must be non-empty and must not contain '=' or NUL");
+        }
+        if self.keybindings.keys().any(|key| !is_terminal_key_name(key)) {
+            bail!("keybindings contains an unsupported key name");
+        }
         if !self.font_size.is_finite() || !(8.0..=32.0).contains(&self.font_size) {
             bail!("font_size must be between 8 and 32");
         }
@@ -161,6 +185,46 @@ impl Config {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         (shell, &self.shell_args)
     }
+}
+
+fn is_terminal_key_name(key: &str) -> bool {
+    matches!(
+        key,
+        "enter"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "tab"
+            | "escape"
+            | "up"
+            | "down"
+            | "right"
+            | "left"
+            | "ctrl+right"
+            | "ctrl+left"
+            | "home"
+            | "end"
+            | "page_up"
+            | "page_down"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    ) || key
+        .strip_prefix("ctrl+")
+        .is_some_and(|letter| {
+            letter.len() == 1
+                && letter.as_bytes()[0].is_ascii_lowercase()
+                && letter != "v"
+        })
 }
 
 impl TerminalColors {
@@ -279,5 +343,45 @@ mod tests {
         let config: Config = toml::from_str("[theme]\ncursor_smear = true")
             .expect("parse cursor smear setting");
         assert!(config.theme.cursor_smear);
+    }
+
+    #[test]
+    fn parses_shell_working_directory_and_environment_overrides() {
+        let config: Config = toml::from_str(
+            "working_directory = 'projects'\n[env]\nEDITOR = 'nvim'\nTERM_PROGRAM = 'custom'\n",
+        )
+        .expect("parse shell options");
+
+        assert_eq!(
+            config.working_directory.as_deref(),
+            Some(std::path::Path::new("projects"))
+        );
+        assert_eq!(config.env.get("EDITOR").map(String::as_str), Some("nvim"));
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_environment_variable_names() {
+        let mut config = Config::default();
+        config.env.insert("BAD=NAME".into(), "value".into());
+
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_terminal_key_sequence_overrides() {
+        let config: Config = toml::from_str(
+            "[keybindings]\nup = \"\\u001b[A\"\n\"ctrl+left\" = \"\\u001b[1;5D\"\n",
+        )
+        .expect("parse keybindings");
+
+        assert_eq!(config.keybindings.get("up").map(String::as_str), Some("\x1b[A"));
+        assert!(config.validate().is_ok());
+
+        let mut invalid = Config::default();
+        invalid
+            .keybindings
+            .insert("unknown".into(), "\x1b[A".into());
+        assert!(invalid.validate().is_err());
     }
 }

@@ -8,14 +8,17 @@ A native terminal emulator built with [CPUI](https://github.com/DEEIX-AI/cpui), 
 
 - Windows and Linux PTY-backed shells
 - CPU-rendered, resizable monospace terminal with ANSI colors and common keyboard input
+- VT behavior provided by the `vt100` parser: cursor movement, screen/line erase, SGR 16/256/truecolor, alternate screen, application cursor mode, and status/cursor-position queries
 - Mouse-wheel scrollback navigation
+- Searchable scrollback with `Ctrl+Shift+F`, `Enter`/`F3` for next match, `Shift+Enter`/`Shift+F3` for previous, and `Escape` to close
+- `Ctrl`-click HTTP/HTTPS URLs to open them in the default browser
 - Mouse drag text selection with `Ctrl+Shift+C` to copy (plain `Ctrl+C` sends an interrupt)
 - Optional fading cursor smear, disabled by default
 - Draggable top strip for borderless Linux and Windows windows
-- TOML configuration for the shell, font family and size, scrollback capacity, background opacity, cursor smear, and terminal palette
+- TOML configuration for the shell, working directory, environment, key sequences, font, scrollback, and theme
 - No GPU rendering dependency
 
-Tabs and broader terminal protocol support are not implemented yet.
+Procterm is a single-terminal window; use tmux or zellij for tabs and splits. Mouse reporting, OSC 8 hyperlinks, terminal graphics protocols, kitty keyboard extensions, and shell integration are not implemented. Bracketed-paste mode is parsed, but Procterm does not yet wrap pasted text in bracketed-paste markers. The protocol list above is the behavior currently covered by the parser integration tests, not a claim of complete xterm compatibility.
 
 ## Build and run
 
@@ -43,6 +46,8 @@ cargo run --release -- ./config.toml --debug
 ```
 
 By default, configuration is read from `$XDG_CONFIG_HOME/procterm/config.toml` on Linux (usually `~/.config/procterm/config.toml`) and `%APPDATA%\procterm\config.toml` on Windows. On first run, Procterm creates the config directory and copies the bundled example config there; existing files are never overwritten. See [`config.example.toml`](config.example.toml) for the available settings.
+
+Set `working_directory` to choose the shell's starting directory, use `[env]` to add or override environment variables, and use `[keybindings]` to override terminal key escape sequences by key name (for example, `up = "\u001b[A"`). These settings, like shell selection, take effect after restarting Procterm.
 
 Set `[theme].background_opacity` between `0.0` and `1.0` to control terminal background transparency (`1.0` is opaque). Transparency requires desktop compositor support on Linux. Windows and Linux windows are borderless at every opacity.
 
