@@ -1468,7 +1468,7 @@ fn selection_text(parser: &mut vt100::Parser, selection: CellSelection) -> Strin
         let screen_row = if row < 0 {
             0
         } else {
-            row.min(isize::from(screen_rows - 1)) as u16
+            row.min((screen_rows - 1) as isize) as u16
         };
         let screen = parser.screen();
         let first_column = if row == start.row {
