@@ -11,7 +11,8 @@ A native terminal emulator built with [CPUI](https://github.com/DEEIX-AI/cpui), 
 - VT behavior provided by the `vt100` parser: cursor movement, screen/line erase, SGR 16/256/truecolor, alternate screen, application cursor mode, and status/cursor-position queries
 - Mouse-wheel scrollback navigation
 - Searchable scrollback with `Ctrl+Shift+F`, `Enter`/`F3` for next match, `Shift+Enter`/`Shift+F3` for previous, and `Escape` to close
-- `Ctrl`-click HTTP/HTTPS URLs to open them in the default browser
+- Underlined HTTP/HTTPS URLs open in the default browser with `Ctrl`-click
+- Optional native backdrop blur where supported by Windows and Linux compositors
 - Mouse drag text selection with `Ctrl+Shift+C` to copy (plain `Ctrl+C` sends an interrupt)
 - Optional fading cursor smear, disabled by default
 - Draggable top strip for borderless Linux and Windows windows
@@ -49,8 +50,8 @@ By default, configuration is read from `$XDG_CONFIG_HOME/procterm/config.toml` o
 
 Set `working_directory` to choose the shell's starting directory, use `[env]` to add or override environment variables, and use `[keybindings]` to override terminal key escape sequences by key name (for example, `up = "\u001b[A"`). These settings, like shell selection, take effect after restarting Procterm.
 
-Set `[theme].background_opacity` between `0.0` and `1.0` to control terminal background transparency (`1.0` is opaque). Transparency requires desktop compositor support on Linux. Windows and Linux windows are borderless at every opacity.
+Set `[theme].background_opacity` between `0.0` and `1.0` to control terminal background transparency (`1.0` is opaque). Set `[theme].background_blur = true` to request native backdrop blur. Blur strength is controlled by the operating system or compositor; `background_opacity` controls how much of it shows through. This is supported by Windows 11 22H2+ and KDE/KWin compositors on Linux; other Linux compositors may ignore the request. Windows and Linux windows are borderless at every opacity.
 
-Set `[theme].cursor_smear = true` to enable a short fading trail behind the cursor. It is disabled by default. The active config file is watched for changes. Font size and theme settings are applied live. Changes to the shell, font family, or scrollback capacity take effect after restarting Procterm.
+Set `[theme].cursor_smear = true` to enable a fading trail behind the cursor. Adjust `[theme].cursor_smear_duration_ms` from `1` to `5000` to control its duration; it defaults to `180` ms. Smear settings take effect live. The active config file is watched for changes. Font size and theme settings are applied live. Changes to the shell, font family, or scrollback capacity take effect after restarting Procterm.
 
 Scroll up over the terminal to browse its configured scrollback history; scroll back down to return to the live prompt.

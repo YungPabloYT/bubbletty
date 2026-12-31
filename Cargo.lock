@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "procterm"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "cpui",
@@ -1867,6 +1867,11 @@ dependencies = [
  "serde",
  "toml",
  "vt100",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols-plasma",
+ "windows-sys 0.59.0",
+ "x11rb",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use cpui::{App, Color, Font, Key, Rect, Shortcut, Sizing, Ui, Waker};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use crate::backdrop::NativeBackdrop;
 use crate::config::{Config, TerminalColors};
 
 enum ReaderEvent {
@@ -73,7 +74,6 @@ enum SpecialGlyph {
     },
 }
 
-const CURSOR_SMEAR_DURATION: Duration = Duration::from_millis(180);
 const CURSOR_SMEAR_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const GLYPH_EDGE_OVERLAP: f32 = 0.75;
 
@@ -250,10 +250,19 @@ fn search_scrollback(parser: &mut vt100::Parser, query: &str) -> Vec<SearchMatch
 }
 
 fn url_at(screen: &vt100::Screen, row: u16, column: u16) -> Option<String> {
+    urls_in_row(screen, row)
+        .into_iter()
+        .find(|(start, end, _)| column >= *start && column <= *end)
+        .map(|(_, _, url)| url)
+}
+
+fn urls_in_row(screen: &vt100::Screen, row: u16) -> Vec<(u16, u16, String)> {
     let (_, columns) = screen.size();
     let mut characters = Vec::new();
     for current_column in 0..columns {
-        let cell = screen.cell(row, current_column)?;
+        let Some(cell) = screen.cell(row, current_column) else {
+            return Vec::new();
+        };
         if cell.is_wide_continuation() {
             continue;
         }
@@ -269,6 +278,7 @@ fn url_at(screen: &vt100::Screen, row: u16, column: u16) -> Option<String> {
     }
 
     let mut index = 0;
+    let mut urls = Vec::new();
     while index < characters.len() {
         while index < characters.len() && characters[index].0.is_whitespace() {
             index += 1;
@@ -301,11 +311,11 @@ fn url_at(screen: &vt100::Screen, row: u16, column: u16) -> Option<String> {
         let end_index = start_index + candidate.chars().count() - 1;
         let start_cell = characters[start_index].1;
         let end_cell = characters[end_index].1;
-        if column >= start_cell && column <= end_cell && valid_http_url(candidate) {
-            return Some(candidate.to_owned());
+        if valid_http_url(candidate) {
+            urls.push((start_cell, end_cell, candidate.to_owned()));
         }
     }
-    None
+    urls
 }
 
 fn valid_http_url(url: &str) -> bool {
@@ -455,6 +465,7 @@ pub struct TerminalApp {
     scroll_remainder: f32,
     cursor_trail: VecDeque<CursorTrail>,
     search: SearchState,
+    native_backdrop: NativeBackdrop,
 }
 
 impl TerminalApp {
@@ -541,6 +552,7 @@ impl TerminalApp {
             scroll_remainder: 0.0,
             cursor_trail: VecDeque::new(),
             search: SearchState::default(),
+            native_backdrop: NativeBackdrop::default(),
         })
     }
 
@@ -635,9 +647,10 @@ impl TerminalApp {
         let show_cursor = parser.screen().scrollback() == 0;
         let now = Instant::now();
         let smear_enabled = self.config.theme.cursor_smear;
+        let smear_duration = Duration::from_millis(self.config.theme.cursor_smear_duration_ms);
         if smear_enabled && show_cursor {
             self.cursor_trail
-                .retain(|trail| now.duration_since(trail.moved_at) < CURSOR_SMEAR_DURATION);
+                .retain(|trail| now.duration_since(trail.moved_at) < smear_duration);
         } else {
             self.cursor_trail.clear();
         }
@@ -731,9 +744,7 @@ impl TerminalApp {
                             }
                             let age = now.duration_since(trail.moved_at);
                             let opacity = 0.4
-                                * (1.0
-                                    - age.as_secs_f32()
-                                        / CURSOR_SMEAR_DURATION.as_secs_f32());
+                                * (1.0 - age.as_secs_f32() / smear_duration.as_secs_f32());
                             p.rect(
                                 Rect::new(
                                     f32::from(trail_column) * cell_width,
@@ -966,6 +977,29 @@ impl TerminalApp {
 
 impl App for TerminalApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        match self
+            .native_backdrop
+            .update(ui, self.config.theme.background_blur)
+        {
+            Ok(Some(true)) => {
+                if self
+                    .status
+                    .as_deref()
+                    .is_some_and(|message| message.starts_with("Background blur"))
+                {
+                    self.status = None;
+                }
+            }
+            Ok(Some(false)) => {
+                self.status = Some(
+                    "Background blur is unavailable with this window system or compositor"
+                        .into(),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => self.status = Some(format!("Background blur failed: {error:#}")),
+        }
+
         if !self.search.open {
             ui.clear_focus();
         }
@@ -1397,6 +1431,11 @@ fn draw_row(
     base_font: Font,
     colors: TerminalColors,
 ) {
+    let urls = urls_in_row(screen, row);
+    let is_url_column = |column| {
+        urls.iter()
+            .any(|(start, end, _)| column >= *start && column <= *end)
+    };
     let mut column = 0;
     while column < columns {
         let Some(first) = screen.cell(row, column) else {
@@ -1478,7 +1517,7 @@ fn draw_row(
         let bold = first.bold();
         let dim = first.dim();
         let italic = first.italic();
-        let underline = first.underline();
+        let underline = first.underline() || is_url_column(column);
         let start = column;
         let mut text = String::new();
 
@@ -1494,11 +1533,12 @@ fn draw_row(
                 if cell_inverse { cell.bgcolor() } else { cell.fgcolor() },
                 colors.foreground,
             );
+            let cell_underline = cell.underline() || is_url_column(column);
             if cell_fg != foreground
                 || cell.bold() != bold
                 || cell.dim() != dim
                 || cell.italic() != italic
-                || cell.underline() != underline
+                || cell_underline != underline
             {
                 break;
             }
@@ -1679,9 +1719,14 @@ mod tests {
         parser.process(b"Open https://example.com/path.");
 
         assert_eq!(
+            urls_in_row(parser.screen(), 0),
+            vec![(5, 28, "https://example.com/path".into())]
+        );
+        assert_eq!(
             url_at(parser.screen(), 0, 14),
             Some("https://example.com/path".into())
         );
+        assert_eq!(url_at(parser.screen(), 0, 29), None);
         parser.process(b"\r\nfile://example.com");
         assert_eq!(url_at(parser.screen(), 0, 10), None);
         assert!(!valid_http_url("https://?query"));

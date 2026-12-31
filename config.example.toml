@@ -20,10 +20,14 @@ scrollback = 10000
 background = "#101318"
 # 0.0 is transparent; 1.0 is opaque.
 background_opacity = 0.9
+# Request native compositor blur behind transparent areas where supported.
+background_blur = false
 foreground = "#d8dee9"
 cursor = "#88c0d0"
 # Leave disabled for a crisp, stationary cursor.
 cursor_smear = false
+# Trail duration in milliseconds (1-5000); 180 matches the default.
+cursor_smear_duration_ms = 180
 palette = [
   "#3b4252", "#bf616a", "#a3be8c", "#ebcb8b",
   "#81a1c1", "#b48ead", "#88c0d0", "#e5e9f0",

@@ -27,9 +27,11 @@ pub struct Config {
 pub struct ThemeConfig {
     pub background: String,
     pub background_opacity: f32,
+    pub background_blur: bool,
     pub foreground: String,
     pub cursor: String,
     pub cursor_smear: bool,
+    pub cursor_smear_duration_ms: u64,
     pub palette: [String; 16],
 }
 
@@ -62,9 +64,11 @@ impl Default for ThemeConfig {
         Self {
             background: "#101318".into(),
             background_opacity: 0.9,
+            background_blur: false,
             foreground: "#d8dee9".into(),
             cursor: "#88c0d0".into(),
             cursor_smear: false,
+            cursor_smear_duration_ms: 180,
             palette: [
                 "#3b4252", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead",
                 "#88c0d0", "#e5e9f0", "#4c566a", "#bf616a", "#a3be8c", "#ebcb8b",
@@ -148,6 +152,9 @@ impl Config {
             || !(0.0..=1.0).contains(&self.theme.background_opacity)
         {
             bail!("theme.background_opacity must be between 0 and 1");
+        }
+        if !(1..=5000).contains(&self.theme.cursor_smear_duration_ms) {
+            bail!("theme.cursor_smear_duration_ms must be between 1 and 5000");
         }
         self.terminal_colors()?;
         Ok(())
@@ -337,12 +344,33 @@ mod tests {
     }
 
     #[test]
-    fn cursor_smear_is_disabled_by_default_and_can_be_enabled_in_config() {
-        assert!(!Config::default().theme.cursor_smear);
+    fn native_background_blur_is_disabled_by_default_and_configurable() {
+        assert!(!Config::default().theme.background_blur);
 
-        let config: Config = toml::from_str("[theme]\ncursor_smear = true")
-            .expect("parse cursor smear setting");
+        let config: Config =
+            toml::from_str("[theme]\nbackground_blur = true").expect("parse background blur");
+        assert!(config.theme.background_blur);
+    }
+
+    #[test]
+    fn cursor_smear_is_disabled_by_default_and_can_be_enabled_in_config() {
+        let default = Config::default();
+        assert!(!default.theme.cursor_smear);
+        assert_eq!(default.theme.cursor_smear_duration_ms, 180);
+
+        let config: Config = toml::from_str(
+            "[theme]\ncursor_smear = true\ncursor_smear_duration_ms = 350",
+        )
+        .expect("parse cursor smear setting");
         assert!(config.theme.cursor_smear);
+        assert_eq!(config.theme.cursor_smear_duration_ms, 350);
+        assert!(config.validate().is_ok());
+
+        let mut invalid = config;
+        invalid.theme.cursor_smear_duration_ms = 0;
+        assert!(invalid.validate().is_err());
+        invalid.theme.cursor_smear_duration_ms = 5001;
+        assert!(invalid.validate().is_err());
     }
 
     #[test]
