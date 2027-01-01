@@ -8,8 +8,13 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use config::Config;
-use cpui::{Appearance, FontSpec, Options};
+use cpui::{Appearance, Bitmap, FontSpec, Options};
 use terminal::TerminalApp;
+
+fn application_icon() -> Result<Bitmap> {
+    Bitmap::from_png(include_bytes!("../assets/bubbletty-window.png"))
+        .context("decoding the application icon")
+}
 
 fn main() -> Result<()> {
     let mut config_path = None;
@@ -28,6 +33,7 @@ fn main() -> Result<()> {
         .size(960, 600)
         .appearance(Appearance::Dark)
         .decorations(!borderless)
+        .icon(application_icon()?)
         .transparent(true);
     if let Some(font_family) = &config.font_family {
         options
@@ -38,4 +44,17 @@ fn main() -> Result<()> {
     let app = TerminalApp::new(config, debug, borderless, config_path)?;
 
     cpui::run(options, app).context("running bubbletty")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::application_icon;
+
+    #[test]
+    fn bundled_application_icon_is_a_valid_bitmap() {
+        let icon = application_icon().unwrap();
+        let (width, height) = icon.size();
+
+        assert_eq!((width, height), (256, 256));
+    }
 }

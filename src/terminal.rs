@@ -1224,20 +1224,14 @@ impl App for TerminalApp {
         #[cfg(windows)]
         let window_insets = self
             .window_bounds_diagnostics
-            .filter(|bounds| bounds.cpui_maximized || bounds.native_maximized)
             .map_or(cpui::Edges::default(), |bounds| {
-                let scale = ui.scale_factor();
-                let client_right = bounds.client_origin.0.saturating_add(bounds.client_size.0);
-                let client_bottom = bounds.client_origin.1.saturating_add(bounds.client_size.1);
-                cpui::Edges {
-                    left: bounds.work_area.0.saturating_sub(bounds.client_origin.0).max(0)
-                        as f32
-                        / scale,
-                    top: bounds.work_area.1.saturating_sub(bounds.client_origin.1).max(0) as f32
-                        / scale,
-                    right: client_right.saturating_sub(bounds.work_area.2).max(0) as f32 / scale,
-                    bottom: client_bottom.saturating_sub(bounds.work_area.3).max(0) as f32 / scale,
-                }
+                crate::backdrop::maximized_content_insets(
+                    bounds.cpui_maximized || bounds.native_maximized,
+                    bounds.client_origin,
+                    bounds.client_size,
+                    bounds.work_area,
+                    ui.scale_factor(),
+                )
             });
         #[cfg(not(windows))]
         let window_insets = cpui::Edges::default();

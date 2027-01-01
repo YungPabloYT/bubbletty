@@ -152,6 +152,27 @@ pub struct WindowBoundsDiagnostics {
     pub usable_client_width: Option<i32>,
 }
 
+pub fn maximized_content_insets(
+    maximized: bool,
+    client_origin: (i32, i32),
+    client_size: (i32, i32),
+    work_area: (i32, i32, i32, i32),
+    scale: f32,
+) -> cpui::Edges {
+    if !maximized {
+        return cpui::Edges::default();
+    }
+
+    let client_right = client_origin.0.saturating_add(client_size.0);
+    let client_bottom = client_origin.1.saturating_add(client_size.1);
+    cpui::Edges {
+        left: work_area.0.saturating_sub(client_origin.0).max(0) as f32 / scale,
+        top: work_area.1.saturating_sub(client_origin.1).max(0) as f32 / scale,
+        right: client_right.saturating_sub(work_area.2).max(0) as f32 / scale,
+        bottom: client_bottom.saturating_sub(work_area.3).max(0) as f32 / scale,
+    }
+}
+
 #[cfg(windows)]
 pub fn window_bounds_diagnostics(ui: &Ui<'_>) -> Result<WindowBoundsDiagnostics> {
     use windows_sys::Win32::Graphics::Gdi::{
@@ -249,6 +270,57 @@ pub fn window_bounds_diagnostics(ui: &Ui<'_>) -> Result<WindowBoundsDiagnostics>
         client_size: (client_width, client.bottom - client.top),
         usable_client_width,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::maximized_content_insets;
+
+    #[test]
+    fn maximized_content_insets_remove_client_overflow_on_each_edge() {
+        assert_eq!(
+            maximized_content_insets(
+                true,
+                (-8, -8),
+                (1936, 1038),
+                (0, 0, 1920, 1022),
+                1.0,
+            ),
+            cpui::Edges {
+                left: 8.0,
+                top: 8.0,
+                right: 8.0,
+                bottom: 8.0,
+            }
+        );
+    }
+
+    #[test]
+    fn restored_window_has_no_content_insets() {
+        assert_eq!(
+            maximized_content_insets(false, (0, 0), (800, 600), (0, 0, 1920, 1022), 1.0),
+            cpui::Edges::default()
+        );
+    }
+
+    #[test]
+    fn maximized_content_insets_convert_physical_overflow_to_logical_pixels() {
+        assert_eq!(
+            maximized_content_insets(
+                true,
+                (-16, -16),
+                (3872, 2076),
+                (0, 0, 3840, 2044),
+                2.0,
+            ),
+            cpui::Edges {
+                left: 8.0,
+                top: 8.0,
+                right: 8.0,
+                bottom: 8.0,
+            }
+        );
+    }
 }
 
 #[cfg(windows)]
