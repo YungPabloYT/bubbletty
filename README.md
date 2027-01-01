@@ -1,4 +1,4 @@
-<img src="assets/bubbletty.svg" width="64" height="64" alt="bubbletty logo">
+<img src="assets/bubbletty.svg" width="128" height="128" alt="bubbletty logo">
 
 # bubbletty
 

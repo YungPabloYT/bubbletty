@@ -58,6 +58,16 @@ struct SearchState {
     selected: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+struct ResizeDiagnostics {
+    window_size: (f32, f32),
+    canvas_size: (f32, f32),
+    scale: f32,
+    cell_size: (f32, f32),
+    requested: (u16, u16),
+    terminal: (u16, u16),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SpecialGlyph {
     Block {
@@ -75,7 +85,54 @@ enum SpecialGlyph {
 }
 
 const CURSOR_SMEAR_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const TERMINAL_RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
+const TERMINAL_RIGHT_EDGE_INSET: f32 = 1.0;
 const GLYPH_EDGE_OVERLAP: f32 = 0.75;
+
+fn terminal_columns(canvas_width: f32, window_width: f32, cell_width: f32) -> usize {
+    ((canvas_width.min(window_width) - TERMINAL_RIGHT_EDGE_INSET).max(0.0) / cell_width)
+        .floor()
+        .clamp(2.0, u16::MAX as f32) as usize
+}
+
+fn terminal_row_offset(
+    rows: usize,
+    cursor_row: u16,
+    scrollback: usize,
+    alternate_screen: bool,
+) -> usize {
+    if scrollback > 0 || alternate_screen {
+        0
+    } else {
+        rows.saturating_sub(usize::from(cursor_row) + 1)
+    }
+}
+
+fn terminal_resize_ready(
+    current: (u16, u16),
+    desired: (u16, u16),
+    pending: &mut Option<(u16, u16, Instant)>,
+    now: Instant,
+) -> bool {
+    if current == desired {
+        *pending = None;
+        return false;
+    }
+
+    match *pending {
+        Some((rows, columns, started))
+            if (rows, columns) == desired && now >= started + TERMINAL_RESIZE_DEBOUNCE =>
+        {
+            *pending = None;
+            true
+        }
+        Some((rows, columns, _)) if (rows, columns) == desired => false,
+        _ => {
+            *pending = Some((desired.0, desired.1, now));
+            false
+        }
+    }
+}
 
 fn special_glyph(glyph: &str) -> Option<SpecialGlyph> {
     let block = |left, top, width, height| {
@@ -416,6 +473,16 @@ fn clear_terminal_scrollback(parser: &mut vt100::Parser, scrollback: usize) {
     *parser = cleared;
 }
 
+fn preserve_scrolled_off_rows(parser: &mut vt100::Parser, rows: u16) {
+    let (current_rows, _) = parser.screen().size();
+    let (cursor_row, _) = parser.screen().cursor_position();
+    let rows_to_scroll = current_rows.saturating_sub(rows).min(cursor_row);
+    if rows_to_scroll > 0 && !parser.screen().alternate_screen() {
+        let scroll = format!("\x1b[{rows_to_scroll}S\x1b[{rows_to_scroll}A");
+        parser.process(scroll.as_bytes());
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TerminalGeometry {
     rect: Rect,
@@ -423,6 +490,7 @@ struct TerminalGeometry {
     cell_height: f32,
     rows: usize,
     columns: usize,
+    row_offset: usize,
 }
 
 impl TerminalGeometry {
@@ -436,7 +504,11 @@ impl TerminalGeometry {
             return None;
         }
         let column = ((pointer.0 - self.rect.x) / self.cell_width).floor() as isize;
-        let row = ((pointer.1 - self.rect.y) / self.cell_height).floor() as isize;
+        let row = ((pointer.1 - self.rect.y) / self.cell_height).floor() as isize
+            - self.row_offset as isize;
+        if !clamp && (row < 0 || row >= self.rows as isize) {
+            return None;
+        }
         Some(CellPosition {
             row: row.clamp(0, self.rows.saturating_sub(1) as isize),
             column: column.clamp(0, self.columns.saturating_sub(1) as isize) as u16,
@@ -504,12 +576,16 @@ pub struct TerminalApp {
     output_bytes: usize,
     dsr_scanner: DsrScanner,
     dimensions: (u16, u16),
+    pending_resize: Option<(u16, u16, Instant)>,
+    resize_diagnostics: Option<ResizeDiagnostics>,
     selection: Option<CellSelection>,
     selecting: bool,
     scroll_remainder: f32,
     cursor_trail: VecDeque<CursorTrail>,
     search: SearchState,
     native_backdrop: NativeBackdrop,
+    #[cfg(windows)]
+    window_bounds_diagnostics: Option<crate::backdrop::WindowBoundsDiagnostics>,
     #[cfg(windows)]
     shift_backtick_down: bool,
 }
@@ -593,12 +669,16 @@ impl TerminalApp {
             output_bytes: 0,
             dsr_scanner: DsrScanner::default(),
             dimensions: (24, 80),
+            pending_resize: None,
+            resize_diagnostics: None,
             selection: None,
             selecting: false,
             scroll_remainder: 0.0,
             cursor_trail: VecDeque::new(),
             search: SearchState::default(),
             native_backdrop: NativeBackdrop::default(),
+            #[cfg(windows)]
+            window_bounds_diagnostics: None,
             #[cfg(windows)]
             shift_backtick_down: false,
         })
@@ -626,6 +706,7 @@ impl TerminalApp {
             pixel_height: 0,
         }) {
             Ok(()) => {
+                preserve_scrolled_off_rows(&mut self.parser, rows);
                 self.parser.screen_mut().set_size(rows, cols);
                 self.dimensions = (rows, cols);
                 true
@@ -706,6 +787,18 @@ impl TerminalApp {
         let active_smear = !cursor_trail.is_empty();
         let mut resized = None;
         let mut geometry = None;
+        let mut canvas_size = None;
+        let mut cell_size = None;
+        let window_size = ui.window_size();
+        let scale = ui.scale_factor();
+        let window_width = window_size.0;
+        #[cfg(windows)]
+        let window_width = self
+            .window_bounds_diagnostics
+            .and_then(|bounds| bounds.usable_client_width)
+            .map_or(window_width, |usable_width| {
+                usable_width as f32 / scale
+            });
 
         let response = ui
             .canvas(Sizing::FILL, Sizing::FILL)
@@ -714,7 +807,9 @@ impl TerminalApp {
                 let (width, height) = p.size();
                 let cell_width = p.measure(font, "0").max(1.0);
                 let cell_height = font_size * 1.45;
-                let columns = ((width / cell_width).floor() as usize).clamp(2, u16::MAX as usize);
+                canvas_size = Some((width, height));
+                cell_size = Some((cell_width, cell_height));
+                let columns = terminal_columns(width, window_width, cell_width);
                 let rows =
                     ((height / cell_height).floor() as usize).clamp(1, u16::MAX as usize);
                 resized = Some((rows as u16, columns as u16));
@@ -725,9 +820,23 @@ impl TerminalApp {
                 let (screen_rows, screen_columns) = screen.size();
                 let visible_rows = rows.min(screen_rows as usize);
                 let visible_columns = columns.min(screen_columns as usize);
-                geometry = Some((cell_width, cell_height, visible_rows, visible_columns));
+                let (cursor_row, _) = screen.cursor_position();
+                let row_offset = terminal_row_offset(
+                    rows,
+                    cursor_row,
+                    screen.scrollback(),
+                    screen.alternate_screen(),
+                );
+                let drawn_rows = visible_rows.min(rows.saturating_sub(row_offset));
+                geometry = Some((
+                    cell_width,
+                    cell_height,
+                    visible_rows,
+                    visible_columns,
+                    row_offset,
+                ));
 
-                for row in 0..visible_rows {
+                for row in 0..drawn_rows {
                     draw_row_backgrounds(
                         p,
                         screen,
@@ -735,6 +844,7 @@ impl TerminalApp {
                         visible_columns as u16,
                         cell_width,
                         cell_height,
+                        row_offset,
                         colors,
                     );
                 }
@@ -745,10 +855,11 @@ impl TerminalApp {
                     draw_search_match(
                         p,
                         found,
-                        visible_rows,
+                        rows,
                         visible_columns,
                         cell_width,
                         cell_height,
+                        row_offset,
                     );
                 }
 
@@ -756,16 +867,17 @@ impl TerminalApp {
                     draw_selection(
                         p,
                         selection,
-                        visible_rows,
+                        rows,
                         visible_columns,
                         cell_width,
                         cell_height,
                         colors.foreground,
                         parser.screen().scrollback(),
+                        row_offset,
                     );
                 }
 
-                for row in 0..visible_rows {
+                for row in 0..drawn_rows {
                     draw_row(
                         p,
                         screen,
@@ -775,18 +887,19 @@ impl TerminalApp {
                         cell_height,
                         font,
                         colors,
+                        row_offset,
                     );
                 }
 
                 let cursor = screen.cursor_position();
                 if show_cursor && !screen.hide_cursor() {
                     let (row, column) = cursor;
-                    if usize::from(row) < visible_rows && usize::from(column) < visible_columns {
+                    if usize::from(row) < drawn_rows && usize::from(column) < visible_columns {
                         let x = f32::from(column) * cell_width;
-                        let y = f32::from(row) * cell_height;
+                        let y = (f32::from(row) + row_offset as f32) * cell_height;
                         for trail in cursor_trail {
                             let (trail_row, trail_column) = trail.position;
-                            if usize::from(trail_row) >= visible_rows
+                            if usize::from(trail_row) >= drawn_rows
                                 || usize::from(trail_column) >= visible_columns
                             {
                                 continue;
@@ -797,7 +910,7 @@ impl TerminalApp {
                             p.rect(
                                 Rect::new(
                                     f32::from(trail_column) * cell_width,
-                                    f32::from(trail_row) * cell_height,
+                                    (f32::from(trail_row) + row_offset as f32) * cell_height,
                                     cell_width,
                                     cell_height,
                                 ),
@@ -825,7 +938,7 @@ impl TerminalApp {
         }
 
         let mut clicked_url = None;
-        if let Some((cell_width, cell_height, rows, columns)) = geometry
+        if let Some((cell_width, cell_height, rows, columns, row_offset)) = geometry
             && rows > 0
             && columns > 0
         {
@@ -835,6 +948,7 @@ impl TerminalApp {
                 cell_height,
                 rows,
                 columns,
+                row_offset,
             };
             let (pressed, down, released, pointer, scroll, command_held) = {
                 let input = ui.input();
@@ -904,9 +1018,33 @@ impl TerminalApp {
         }
 
         if let Some((rows, columns)) = resized {
-            if self.resize(rows, columns) {
-                ui.request_repaint();
+            if terminal_resize_ready(
+                self.dimensions,
+                (rows, columns),
+                &mut self.pending_resize,
+                Instant::now(),
+            ) {
+                if self.resize(rows, columns) {
+                    ui.request_repaint();
+                }
+            } else if let Some((_, _, started)) = self.pending_resize {
+                let deadline = started + TERMINAL_RESIZE_DEBOUNCE;
+                ui.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
             }
+        }
+
+        if self.debug
+            && let (Some(canvas_size), Some(cell_size), Some(requested)) =
+                (canvas_size, cell_size, resized)
+        {
+            self.resize_diagnostics = Some(ResizeDiagnostics {
+                window_size,
+                canvas_size,
+                scale,
+                cell_size,
+                requested,
+                terminal: self.dimensions,
+            });
         }
 
         if let Some(url) = clicked_url
@@ -1046,6 +1184,14 @@ impl TerminalApp {
 
 impl App for TerminalApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(windows)]
+        match crate::backdrop::window_bounds_diagnostics(ui) {
+            Ok(diagnostics) => {
+                self.window_bounds_diagnostics = Some(diagnostics);
+            }
+            Err(error) => self.status = Some(format!("Window bounds inspection failed: {error:#}")),
+        }
+
         match self
             .native_backdrop
             .update(ui, self.config.theme.background_blur)
@@ -1075,7 +1221,28 @@ impl App for TerminalApp {
         let mut drag_bar_background = self.colors.background;
         drag_bar_background.a = drag_bar_background.a.max(0.01);
 
-        ui.column().fill().children(|ui| {
+        #[cfg(windows)]
+        let window_insets = self
+            .window_bounds_diagnostics
+            .filter(|bounds| bounds.cpui_maximized || bounds.native_maximized)
+            .map_or(cpui::Edges::default(), |bounds| {
+                let scale = ui.scale_factor();
+                let client_right = bounds.client_origin.0.saturating_add(bounds.client_size.0);
+                let client_bottom = bounds.client_origin.1.saturating_add(bounds.client_size.1);
+                cpui::Edges {
+                    left: bounds.work_area.0.saturating_sub(bounds.client_origin.0).max(0)
+                        as f32
+                        / scale,
+                    top: bounds.work_area.1.saturating_sub(bounds.client_origin.1).max(0) as f32
+                        / scale,
+                    right: client_right.saturating_sub(bounds.work_area.2).max(0) as f32 / scale,
+                    bottom: client_bottom.saturating_sub(bounds.work_area.3).max(0) as f32 / scale,
+                }
+            });
+        #[cfg(not(windows))]
+        let window_insets = cpui::Edges::default();
+
+        ui.column().fill().padding(window_insets).children(|ui| {
             if self.draggable_title_bar {
                 let (_, drag_area) = ui
                     .row()
@@ -1117,6 +1284,59 @@ impl App for TerminalApp {
                             )
                         },
                         str::to_owned,
+                    ))
+                    .text_sm()
+                    .muted();
+                }
+                if self.debug
+                    && let Some(diagnostics) = self.resize_diagnostics
+                {
+                    ui.text(format!(
+                        "Resize window {:.1}x{:.1} dp (~{:.0}x{:.0} px @ {:.2}); canvas {:.1}x{:.1} dp",
+                        diagnostics.window_size.0,
+                        diagnostics.window_size.1,
+                        diagnostics.window_size.0 * diagnostics.scale,
+                        diagnostics.window_size.1 * diagnostics.scale,
+                        diagnostics.scale,
+                        diagnostics.canvas_size.0,
+                        diagnostics.canvas_size.1,
+                    ))
+                    .text_sm()
+                    .muted();
+                    ui.text(format!(
+                        "Cell {:.2}x{:.2} dp ({:.2} px wide); PTY {}x{} -> {}x{}",
+                        diagnostics.cell_size.0,
+                        diagnostics.cell_size.1,
+                        diagnostics.cell_size.0 * diagnostics.scale,
+                        diagnostics.terminal.1,
+                        diagnostics.terminal.0,
+                        diagnostics.requested.1,
+                        diagnostics.requested.0,
+                    ))
+                    .text_sm()
+                    .muted();
+                }
+                #[cfg(windows)]
+                if self.debug
+                    && let Some(bounds) = self.window_bounds_diagnostics
+                {
+                    ui.text(format!(
+                        "Maximized CPUI={} Win32={}; window ({},{}) {}x{}, client ({},{}) {}x{}, usable width={:?} px; work area ({},{}) {}x{}",
+                        bounds.cpui_maximized,
+                        bounds.native_maximized,
+                        bounds.current.0,
+                        bounds.current.1,
+                        bounds.current.2 - bounds.current.0,
+                        bounds.current.3 - bounds.current.1,
+                        bounds.client_origin.0,
+                        bounds.client_origin.1,
+                        bounds.client_size.0,
+                        bounds.client_size.1,
+                        bounds.usable_client_width,
+                        bounds.work_area.0,
+                        bounds.work_area.1,
+                        bounds.work_area.2 - bounds.work_area.0,
+                        bounds.work_area.3 - bounds.work_area.1,
                     ))
                     .text_sm()
                     .muted();
@@ -1384,13 +1604,20 @@ fn draw_selection(
     cell_height: f32,
     color: Color,
     scrollback: usize,
+    row_offset: usize,
 ) {
     if rows == 0 || columns == 0 {
         return;
     }
     let (start, end) = selection.bounds();
-    let start_row = start.row.saturating_add(scrollback as isize);
-    let end_row = end.row.saturating_add(scrollback as isize);
+    let start_row = start
+        .row
+        .saturating_add(scrollback as isize)
+        .saturating_add(row_offset as isize);
+    let end_row = end
+        .row
+        .saturating_add(scrollback as isize)
+        .saturating_add(row_offset as isize);
     if end_row < 0 || start_row >= rows as isize {
         return;
     }
@@ -1431,8 +1658,10 @@ fn draw_search_match(
     visible_columns: usize,
     cell_width: f32,
     cell_height: f32,
+    row_offset: usize,
 ) {
-    if usize::from(found.row) >= visible_rows || usize::from(found.start_column) >= visible_columns
+    if usize::from(found.row) + row_offset >= visible_rows
+        || usize::from(found.start_column) >= visible_columns
     {
         return;
     }
@@ -1442,7 +1671,7 @@ fn draw_search_match(
     painter.rect(
         Rect::new(
             f32::from(found.start_column) * cell_width,
-            f32::from(found.row) * cell_height,
+            (f32::from(found.row) + row_offset as f32) * cell_height,
             width,
             cell_height,
         ),
@@ -1511,6 +1740,7 @@ fn draw_row(
     cell_height: f32,
     base_font: Font,
     colors: TerminalColors,
+    row_offset: usize,
 ) {
     let urls = urls_in_row(screen, row);
     let is_url_column = |column| {
@@ -1541,7 +1771,7 @@ fn draw_row(
                 }
             }
             let cell_x = f32::from(start) * cell_width;
-            let cell_y = f32::from(row) * cell_height;
+            let cell_y = (f32::from(row) + row_offset as f32) * cell_height;
             let run_width = f32::from(end - start) * cell_width;
             match glyph {
                 SpecialGlyph::Block {
@@ -1634,7 +1864,7 @@ fn draw_row(
         }
 
         let x = f32::from(start) * cell_width;
-        let y = f32::from(row) * cell_height;
+        let y = (f32::from(row) + row_offset as f32) * cell_height;
         let run_width = f32::from(column - start) * cell_width;
         let mut font = base_font;
         if bold {
@@ -1692,6 +1922,7 @@ fn draw_row_backgrounds(
     columns: u16,
     cell_width: f32,
     cell_height: f32,
+    row_offset: usize,
     colors: TerminalColors,
 ) {
     let mut column = 0;
@@ -1722,12 +1953,11 @@ fn draw_row_backgrounds(
         }
 
         let x = f32::from(start) * cell_width;
-        let y = f32::from(row) * cell_height;
+        let y = (f32::from(row) + row_offset as f32) * cell_height;
         let run_width = f32::from(column - start) * cell_width;
-        painter.rect(
-            Rect::new(x, y, run_width, cell_height),
-            background,
-        );
+        if background != colors.background {
+            painter.rect(Rect::new(x, y, run_width, cell_height), background);
+        }
 
         if column == start {
             return;
@@ -1739,10 +1969,68 @@ fn draw_row_backgrounds(
 mod tests {
     use super::{
         CellPosition, CellSelection, DsrRequest, DsrScanner, GLYPH_EDGE_OVERLAP, Rect,
-        SpecialGlyph, clear_terminal_scrollback, joined_glyph_rect, joined_horizontal_line_rect,
-        scrollback_rows, search_scrollback, selection_text, special_glyph, special_glyph_at,
-        append_tilde_if_missing, url_at, urls_in_row, valid_http_url,
+        SpecialGlyph, TERMINAL_RESIZE_DEBOUNCE, TERMINAL_RIGHT_EDGE_INSET,
+        append_tilde_if_missing,
+        clear_terminal_scrollback, joined_glyph_rect, joined_horizontal_line_rect,
+        preserve_scrolled_off_rows, scrollback_rows, search_scrollback, selection_text,
+        special_glyph, special_glyph_at, terminal_columns, terminal_resize_ready,
+        terminal_row_offset, url_at, urls_in_row, valid_http_url,
     };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn terminal_columns_use_current_window_size_when_canvas_layout_is_stale() {
+        let columns = terminal_columns(120.0, 100.5, 10.0);
+
+        assert_eq!(columns, 9);
+        assert!(columns as f32 * 10.0 <= 100.5 - TERMINAL_RIGHT_EDGE_INSET);
+    }
+
+    #[test]
+    fn terminal_row_offset_anchors_normal_screen_cursor_at_bottom() {
+        assert_eq!(terminal_row_offset(40, 5, 0, false), 34);
+        assert_eq!(terminal_row_offset(40, 39, 0, false), 0);
+        assert_eq!(terminal_row_offset(40, 5, 2, false), 0);
+        assert_eq!(terminal_row_offset(40, 5, 0, true), 0);
+    }
+
+    #[test]
+    fn terminal_resize_waits_for_a_stable_size() {
+        let start = Instant::now();
+        let mut pending = None;
+
+        assert!(!terminal_resize_ready(
+            (24, 80),
+            (30, 100),
+            &mut pending,
+            start
+        ));
+        assert!(!terminal_resize_ready(
+            (24, 80),
+            (30, 100),
+            &mut pending,
+            start + Duration::from_millis(50)
+        ));
+        assert!(!terminal_resize_ready(
+            (24, 80),
+            (31, 100),
+            &mut pending,
+            start + Duration::from_millis(60)
+        ));
+        assert!(!terminal_resize_ready(
+            (24, 80),
+            (31, 100),
+            &mut pending,
+            start + TERMINAL_RESIZE_DEBOUNCE - Duration::from_millis(1)
+        ));
+        assert!(terminal_resize_ready(
+            (24, 80),
+            (31, 100),
+            &mut pending,
+            start + TERMINAL_RESIZE_DEBOUNCE + Duration::from_millis(60)
+        ));
+        assert!(pending.is_none());
+    }
 
     #[test]
     fn dsr_scanner_handles_queries_split_across_reads() {
@@ -1913,6 +2201,54 @@ mod tests {
         assert_eq!(parser.screen().cursor_position(), cursor);
         assert!(parser.screen().application_cursor());
         assert_eq!(parser.screen().contents(), contents);
+    }
+
+    #[test]
+    fn shrinking_screen_moves_removed_top_rows_into_scrollback() {
+        let mut parser = vt100::Parser::new(4, 12, 20);
+        parser.process(b"one\r\ntwo\r\nthree\r\nfour");
+
+        preserve_scrolled_off_rows(&mut parser, 2);
+        parser.screen_mut().set_size(2, 12);
+
+        assert_eq!(
+            parser.screen().rows(0, 12).collect::<Vec<_>>(),
+            ["three", "four"]
+        );
+        assert_eq!(parser.screen().cursor_position().0, 1);
+        parser.process(b"!");
+        assert_eq!(
+            parser.screen().rows(0, 12).collect::<Vec<_>>(),
+            ["three", "four!"]
+        );
+        parser.screen_mut().set_scrollback(2);
+        assert_eq!(
+            parser.screen().rows(0, 12).collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+        parser.screen_mut().set_scrollback(0);
+        preserve_scrolled_off_rows(&mut parser, 2);
+        parser.screen_mut().set_size(2, 12);
+        assert_eq!(
+            parser.screen().rows(0, 12).collect::<Vec<_>>(),
+            ["four!", ""]
+        );
+        parser.screen_mut().set_scrollback(3);
+        assert_eq!(
+            parser.screen().rows(0, 12).collect::<Vec<_>>(),
+            ["one", "two", "three"]
+        );
+        parser.screen_mut().set_scrollback(0);
+        parser.screen_mut().set_size(4, 12);
+        assert_eq!(
+            parser.screen().rows(0, 12).collect::<Vec<_>>(),
+            ["four!", "", "", ""]
+        );
+        parser.screen_mut().set_scrollback(3);
+        assert_eq!(
+            parser.screen().rows(0, 12).collect::<Vec<_>>(),
+            ["one", "two", "three"]
+        );
     }
 
     #[test]

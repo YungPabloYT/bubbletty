@@ -141,6 +141,117 @@ impl NativeBackdrop {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
+pub struct WindowBoundsDiagnostics {
+    pub cpui_maximized: bool,
+    pub native_maximized: bool,
+    pub current: (i32, i32, i32, i32),
+    pub work_area: (i32, i32, i32, i32),
+    pub client_origin: (i32, i32),
+    pub client_size: (i32, i32),
+    pub usable_client_width: Option<i32>,
+}
+
+#[cfg(windows)]
+pub fn window_bounds_diagnostics(ui: &Ui<'_>) -> Result<WindowBoundsDiagnostics> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, IsZoomed,
+    };
+
+    let window = ui
+        .window_handle()
+        .context("getting the native window handle to inspect its bounds")?;
+    let RawWindowHandle::Win32(window) = window.as_raw() else {
+        return Ok(WindowBoundsDiagnostics {
+            cpui_maximized: ui.window_maximized(),
+            native_maximized: false,
+            current: (0, 0, 0, 0),
+            work_area: (0, 0, 0, 0),
+            client_origin: (0, 0),
+            client_size: (0, 0),
+            usable_client_width: None,
+        });
+    };
+    let hwnd = window.hwnd.get() as _;
+
+    // SAFETY: the handle belongs to the live CPUI window.
+    let native_maximized = unsafe { IsZoomed(hwnd) } != 0;
+    let cpui_maximized = ui.window_maximized();
+
+    let mut current = windows_sys::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` is live and `current` is a valid output pointer.
+    if unsafe { GetWindowRect(hwnd, &mut current) } == 0 {
+        anyhow::bail!("getting the window bounds failed");
+    }
+
+    let mut client = windows_sys::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` is live and `client` is a valid output pointer.
+    if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+        anyhow::bail!("getting the window client bounds failed");
+    }
+    let mut client_origin = windows_sys::Win32::Foundation::POINT {
+        x: client.left,
+        y: client.top,
+    };
+    // SAFETY: `hwnd` is live and `client_origin` is a valid in/out point.
+    if unsafe { ClientToScreen(hwnd, &mut client_origin) } == 0 {
+        anyhow::bail!("converting the client origin to screen coordinates failed");
+    }
+
+    // SAFETY: `hwnd` is live; nearest monitor is valid for the current window.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    // SAFETY: MONITORINFO is a plain C struct, and all-zero fields are valid until populated.
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    // SAFETY: `monitor` is valid and `info` has its size initialized.
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        anyhow::bail!("getting the maximized window's monitor work area failed");
+    }
+
+    let work_area = info.rcWork;
+    let current_bounds = (current.left, current.top, current.right, current.bottom);
+    let work_bounds = (
+        work_area.left,
+        work_area.top,
+        work_area.right,
+        work_area.bottom,
+    );
+    let client_width = client.right - client.left;
+    let usable_client_width = if cpui_maximized || native_maximized {
+        let visible_right = client_origin
+            .x
+            .saturating_add(client_width)
+            .min(work_area.right);
+        Some(visible_right.saturating_sub(client_origin.x).max(0))
+    } else {
+        None
+    };
+
+    Ok(WindowBoundsDiagnostics {
+        cpui_maximized,
+        native_maximized,
+        current: current_bounds,
+        work_area: work_bounds,
+        client_origin: (client_origin.x, client_origin.y),
+        client_size: (client_width, client.bottom - client.top),
+        usable_client_width,
+    })
+}
+
+#[cfg(windows)]
 fn enable_windows(ui: &Ui<'_>) -> Result<bool> {
     set_windows_blur(ui, true)
 }
