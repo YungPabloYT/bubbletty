@@ -95,8 +95,26 @@ fn terminal_columns(canvas_width: f32, window_width: f32, cell_width: f32) -> us
         .clamp(2.0, u16::MAX as f32) as usize
 }
 
-fn terminal_row_offset(viewport_rows: usize, terminal_rows: usize) -> usize {
-    viewport_rows.saturating_sub(terminal_rows)
+fn terminal_row_offset(viewport_rows: usize, screen: &vt100::Screen) -> usize {
+    if screen.scrollback() > 0 || screen.alternate_screen() {
+        return 0;
+    }
+
+    let (screen_rows, screen_columns) = screen.size();
+    let (cursor_row, _) = screen.cursor_position();
+    let content_below_cursor = (cursor_row.saturating_add(1)..screen_rows).any(|row| {
+        (0..screen_columns).any(|column| {
+            screen
+                .cell(row, column)
+                .is_some_and(vt100::Cell::has_contents)
+        })
+    });
+
+    if content_below_cursor {
+        0
+    } else {
+        viewport_rows.saturating_sub(usize::from(cursor_row) + 1)
+    }
 }
 
 fn terminal_resize_ready(
@@ -811,7 +829,7 @@ impl TerminalApp {
                 let (screen_rows, screen_columns) = screen.size();
                 let visible_rows = rows.min(screen_rows as usize);
                 let visible_columns = columns.min(screen_columns as usize);
-                let row_offset = terminal_row_offset(rows, screen_rows as usize);
+                let row_offset = terminal_row_offset(rows, screen);
                 let drawn_rows = visible_rows.min(rows.saturating_sub(row_offset));
                 geometry = Some((
                     cell_width,
@@ -1966,10 +1984,44 @@ mod tests {
     }
 
     #[test]
-    fn terminal_row_offset_only_accounts_for_rows_outside_terminal() {
-        assert_eq!(terminal_row_offset(40, 24), 16);
-        assert_eq!(terminal_row_offset(24, 24), 0);
-        assert_eq!(terminal_row_offset(24, 40), 0);
+    fn terminal_row_offset_bottom_aligns_normal_screen_with_blank_rows() {
+        let mut parser = vt100::Parser::new(4, 12, 10);
+        parser.process(b"one\r\ntwo");
+
+        assert_eq!(terminal_row_offset(8, parser.screen()), 6);
+    }
+
+    #[test]
+    fn terminal_row_offset_keeps_cursor_bottom_aligned_when_it_moves() {
+        let mut parser = vt100::Parser::new(4, 12, 10);
+        parser.process(b"one\r\ntwo");
+        let first_offset = terminal_row_offset(8, parser.screen());
+        let first_cursor_row = parser.screen().cursor_position().0;
+
+        parser.process(b"\x1b[2B");
+        let second_offset = terminal_row_offset(8, parser.screen());
+        let second_cursor_row = parser.screen().cursor_position().0;
+
+        assert_eq!(
+            usize::from(first_cursor_row) + first_offset,
+            usize::from(second_cursor_row) + second_offset
+        );
+    }
+
+    #[test]
+    fn terminal_row_offset_keeps_content_below_cursor_in_place() {
+        let mut parser = vt100::Parser::new(4, 12, 10);
+        parser.process(b"\x1b[4;1Hbar\x1b[1;1H");
+
+        assert_eq!(terminal_row_offset(8, parser.screen()), 0);
+    }
+
+    #[test]
+    fn terminal_row_offset_does_not_shift_alternate_screen_programs() {
+        let mut parser = vt100::Parser::new(4, 12, 10);
+        parser.process(b"\x1b[?1049h");
+
+        assert_eq!(terminal_row_offset(8, parser.screen()), 0);
     }
 
     #[test]
