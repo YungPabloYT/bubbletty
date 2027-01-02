@@ -95,17 +95,8 @@ fn terminal_columns(canvas_width: f32, window_width: f32, cell_width: f32) -> us
         .clamp(2.0, u16::MAX as f32) as usize
 }
 
-fn terminal_row_offset(
-    rows: usize,
-    cursor_row: u16,
-    scrollback: usize,
-    alternate_screen: bool,
-) -> usize {
-    if scrollback > 0 || alternate_screen {
-        0
-    } else {
-        rows.saturating_sub(usize::from(cursor_row) + 1)
-    }
+fn terminal_row_offset(viewport_rows: usize, terminal_rows: usize) -> usize {
+    viewport_rows.saturating_sub(terminal_rows)
 }
 
 fn terminal_resize_ready(
@@ -820,13 +811,7 @@ impl TerminalApp {
                 let (screen_rows, screen_columns) = screen.size();
                 let visible_rows = rows.min(screen_rows as usize);
                 let visible_columns = columns.min(screen_columns as usize);
-                let (cursor_row, _) = screen.cursor_position();
-                let row_offset = terminal_row_offset(
-                    rows,
-                    cursor_row,
-                    screen.scrollback(),
-                    screen.alternate_screen(),
-                );
+                let row_offset = terminal_row_offset(rows, screen_rows as usize);
                 let drawn_rows = visible_rows.min(rows.saturating_sub(row_offset));
                 geometry = Some((
                     cell_width,
@@ -1981,11 +1966,10 @@ mod tests {
     }
 
     #[test]
-    fn terminal_row_offset_anchors_normal_screen_cursor_at_bottom() {
-        assert_eq!(terminal_row_offset(40, 5, 0, false), 34);
-        assert_eq!(terminal_row_offset(40, 39, 0, false), 0);
-        assert_eq!(terminal_row_offset(40, 5, 2, false), 0);
-        assert_eq!(terminal_row_offset(40, 5, 0, true), 0);
+    fn terminal_row_offset_only_accounts_for_rows_outside_terminal() {
+        assert_eq!(terminal_row_offset(40, 24), 16);
+        assert_eq!(terminal_row_offset(24, 24), 0);
+        assert_eq!(terminal_row_offset(24, 40), 0);
     }
 
     #[test]
