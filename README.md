@@ -9,6 +9,8 @@ A native terminal emulator built with [CPUI](https://github.com/DEEIX-AI/cpui), 
 - Windows and Linux PTY-backed shells
 - CPU-rendered, resizable monospace terminal with ANSI colors and common keyboard input
 - VT behavior provided by the `vt100` parser: cursor movement, screen/line erase, SGR 16/256/truecolor, alternate screen, application cursor mode, and status/cursor-position queries
+- Bracketed paste, SGR mouse reporting, OSC 7 working-directory updates, clickable HTTP/HTTPS OSC 8 hyperlinks, and OSC 52 clipboard writes
+- Manually sourced shell integration for PowerShell, Bash, Zsh, and Fish with OSC 133 prompt/command markers
 - Mouse-wheel scrollback navigation
 - Searchable scrollback with `Ctrl+Shift+F`, `Enter`/`F3` for next match, `Shift+Enter`/`Shift+F3` for previous, and `Escape` to close
 - Underlined HTTP/HTTPS URLs open in the default browser with `Ctrl`-click
@@ -19,7 +21,7 @@ A native terminal emulator built with [CPUI](https://github.com/DEEIX-AI/cpui), 
 - TOML configuration for the shell, working directory, environment, key sequences, font, scrollback, and theme
 - No GPU rendering dependency
 
-Bubbletty is a single-terminal window; use tmux or zellij for tabs and splits. Mouse reporting, OSC 8 hyperlinks, terminal graphics protocols, kitty keyboard extensions, and shell integration are not implemented. Bubbletty does not yet wrap pasted text in bracketed-paste markers. The protocol list above is the behavior currently covered by the parser integration tests, not a claim of complete xterm compatibility.
+Bubbletty is a single-terminal window; use tmux or zellij for tabs and splits. Terminal graphics protocols and kitty keyboard extensions are not implemented. The protocol list above is the behavior currently covered by the parser integration tests, not a claim of complete xterm compatibility.
 
 ## Build and run
 
@@ -49,6 +51,8 @@ cargo run --release -- ./config.toml --debug
 By default, configuration is read from `$XDG_CONFIG_HOME/bubbletty/config.toml` on Linux (usually `~/.config/bubbletty/config.toml`) and `%APPDATA%\bubbletty\config.toml` on Windows. On first run, bubbletty creates the config directory and copies the bundled example config there; existing files are never overwritten. See [`config.example.toml`](config.example.toml) for the available settings.
 
 Set `working_directory` to choose the shell's starting directory, use `[env]` to add or override environment variables, and use `[keybindings]` to override terminal key escape sequences by key name (for example, `up = "\u001b[A"`). These settings, like shell selection, take effect after restarting bubbletty.
+
+Shell integration scripts are in [`shell-integration`](shell-integration/README.md). Source the script for your shell manually; bubbletty does not modify shell startup files. `allow_osc52_clipboard` permits applications to write text to the system clipboard (enabled by default); OSC 52 clipboard reads are always denied.
 
 Set `[theme].background_opacity` between `0.0` and `1.0` to control terminal background transparency (`1.0` is opaque). Set `[theme].background_blur = true` to request native backdrop blur. Blur strength is controlled by the operating system or compositor; `background_opacity` controls how much of it shows through. This is supported by Windows 11 22H2+ and KDE/KWin compositors on Linux; other Linux compositors may ignore the request. Windows and Linux windows are borderless at every opacity.
 

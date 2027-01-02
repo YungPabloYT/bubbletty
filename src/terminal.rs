@@ -14,6 +14,261 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use crate::backdrop::NativeBackdrop;
 use crate::config::{Config, TerminalColors};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HyperlinkSpan {
+    row: u16,
+    start_column: u16,
+    end_column: u16,
+    url: String,
+    label: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TerminalCallbacks {
+    allow_osc52_clipboard: bool,
+    window_title: Option<String>,
+    current_directory: Option<PathBuf>,
+    pending_clipboard_text: Option<String>,
+    shell_markers_seen: bool,
+    at_shell_prompt: bool,
+    active_hyperlink: Option<(String, (u16, u16))>,
+    hyperlinks: Vec<HyperlinkSpan>,
+}
+
+impl vt100::Callbacks for TerminalCallbacks {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.window_title = Some(sanitize_terminal_text(title, 256));
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _: &[u8], data: &[u8]) {
+        if self.allow_osc52_clipboard {
+            self.pending_clipboard_text = decode_base64_text(data);
+        }
+    }
+
+    fn paste_from_clipboard(&mut self, _: &mut vt100::Screen, _: &[u8]) {}
+
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        let Some(command) = params.first().copied() else {
+            return;
+        };
+        match command {
+            b"7" if params.len() == 2 => {
+                self.current_directory = parse_file_uri(params[1]);
+            }
+            b"133" if params.len() >= 2 => {
+                self.shell_markers_seen = true;
+                match params[1] {
+                    b"A" | b"B" => self.at_shell_prompt = true,
+                    b"C" => self.at_shell_prompt = false,
+                    b"D" => self.at_shell_prompt = false,
+                    _ => {}
+                }
+            }
+            b"8" if params.len() >= 3 => {
+                let (row, column) = screen.cursor_position();
+                if let Some((url, (start_row, start_column))) = self.active_hyperlink.take() {
+                    if screen.scrollback() == 0 {
+                        self.hyperlinks.extend(hyperlink_spans(
+                            screen,
+                            (start_row, start_column),
+                            (row, column),
+                            url,
+                        ));
+                    }
+                    if self.hyperlinks.len() > 4096 {
+                        let remove_count = self.hyperlinks.len() - 4096;
+                        self.hyperlinks.drain(..remove_count);
+                    }
+                }
+                let uri = params[2..].iter().enumerate().fold(
+                    Vec::new(),
+                    |mut uri, (index, parameter)| {
+                        if index > 0 {
+                            uri.push(b';');
+                        }
+                        uri.extend_from_slice(parameter);
+                        uri
+                    },
+                );
+                if !uri.is_empty() {
+                    let url = sanitize_terminal_text(&uri, 4096);
+                    if valid_http_url(&url) {
+                        self.active_hyperlink = Some((url, (row, column)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hyperlink_spans(
+    screen: &vt100::Screen,
+    start: (u16, u16),
+    end: (u16, u16),
+    url: String,
+) -> Vec<HyperlinkSpan> {
+    let (rows, columns) = screen.size();
+    if rows == 0 || columns == 0 || end < start {
+        return Vec::new();
+    }
+    (start.0..=end.0.min(rows - 1))
+        .filter_map(|row| {
+            let first = if row == start.0 { start.1 } else { 0 };
+            let exclusive_end = if row == end.0 { end.1 } else { columns }.min(columns);
+            (exclusive_end > first).then(|| HyperlinkSpan {
+                row,
+                start_column: first,
+                end_column: exclusive_end - 1,
+                url: url.clone(),
+                label: screen_text_in_range(screen, row, first, exclusive_end - 1),
+            })
+        })
+        .collect()
+}
+
+fn screen_text_in_range(screen: &vt100::Screen, row: u16, start: u16, end: u16) -> String {
+    let mut text = String::new();
+    for column in start..=end {
+        if let Some(cell) = screen.cell(row, column)
+            && !cell.is_wide_continuation()
+        {
+            if cell.has_contents() {
+                text.push_str(cell.contents());
+            } else {
+                text.push(' ');
+            }
+        }
+    }
+    text
+}
+
+fn hyperlink_at(
+    screen: &vt100::Screen,
+    links: &[HyperlinkSpan],
+    row: u16,
+    column: u16,
+) -> Option<String> {
+    let link = links
+        .iter()
+        .find(|link| link.row == row && column >= link.start_column && column <= link.end_column)
+        .filter(|link| {
+            screen_text_in_range(screen, row, link.start_column, link.end_column) == link.label
+                && !link.label.trim().is_empty()
+        })?;
+    Some(link.url.clone())
+}
+
+fn sanitize_terminal_text(bytes: &[u8], max_chars: usize) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+fn decode_base64_text(input: &[u8]) -> Option<String> {
+    if input.len() > 1_398_104 || input.len() % 4 != 0 {
+        return None;
+    }
+
+    let mut decoded = Vec::with_capacity(input.len() / 4 * 3);
+    for (index, chunk) in input.chunks_exact(4).enumerate() {
+        let last_chunk = index + 1 == input.len() / 4;
+        let values = [
+            base64_value(chunk[0])?,
+            base64_value(chunk[1])?,
+            if chunk[2] == b'=' && last_chunk {
+                0
+            } else {
+                base64_value(chunk[2])?
+            },
+            if chunk[3] == b'=' && last_chunk {
+                0
+            } else {
+                base64_value(chunk[3])?
+            },
+        ];
+        if (!last_chunk && (chunk[2] == b'=' || chunk[3] == b'='))
+            || (chunk[2] == b'=' && chunk[3] != b'=')
+        {
+            return None;
+        }
+        decoded.push((values[0] << 2) | (values[1] >> 4));
+        if chunk[2] != b'=' {
+            decoded.push((values[1] << 4) | (values[2] >> 2));
+        }
+        if chunk[3] != b'=' {
+            decoded.push((values[2] << 6) | values[3]);
+        }
+        if decoded.len() > 1024 * 1024 {
+            return None;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn parse_file_uri(uri: &[u8]) -> Option<PathBuf> {
+    let uri = std::str::from_utf8(uri).ok()?;
+    let path = uri.strip_prefix("file://")?;
+    let path = path.strip_prefix("localhost").unwrap_or(path);
+    if !path.starts_with('/') {
+        return None;
+    }
+    let decoded = percent_decode(path)?;
+    if decoded.chars().any(char::is_control) {
+        return None;
+    }
+
+    #[cfg(windows)]
+    let decoded = decoded
+        .strip_prefix('/')
+        .filter(|path| path.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(&decoded)
+        .to_owned();
+
+    Some(PathBuf::from(decoded))
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 enum ReaderEvent {
     Output(Vec<u8>),
     Error(String),
@@ -95,8 +350,17 @@ fn terminal_columns(canvas_width: f32, window_width: f32, cell_width: f32) -> us
         .clamp(2.0, u16::MAX as f32) as usize
 }
 
-fn terminal_row_offset(viewport_rows: usize, screen: &vt100::Screen) -> usize {
-    if screen.scrollback() > 0 || screen.alternate_screen() {
+fn terminal_row_offset(
+    viewport_rows: usize,
+    screen: &vt100::Screen,
+    shell_markers_seen: bool,
+    at_shell_prompt: bool,
+) -> usize {
+    if !shell_markers_seen
+        || !at_shell_prompt
+        || screen.scrollback() > 0
+        || screen.alternate_screen()
+    {
         return 0;
     }
 
@@ -142,6 +406,60 @@ fn terminal_resize_ready(
         }
     }
 }
+
+
+
+fn bracketed_paste(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len() + 12);
+    bytes.extend_from_slice(b"\x1b[200~");
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.extend_from_slice(b"\x1b[201~");
+    bytes
+}
+
+fn sgr_mouse_report(
+    button: u8,
+    position: CellPosition,
+    release: bool,
+    motion: bool,
+    modifiers: u8,
+) -> Vec<u8> {
+    let button = button | modifiers | if motion { 32 } else { 0 };
+    format!(
+        "\x1b[<{button};{};{}{}",
+        position.column.saturating_add(1),
+        position.row.saturating_add(1),
+        if release { 'm' } else { 'M' },
+    )
+    .into_bytes()
+}
+
+fn wheel_mouse_reports(
+    scroll: f32,
+    cell_height: f32,
+    remainder: &mut f32,
+    position: CellPosition,
+    modifiers: u8,
+) -> Vec<Vec<u8>> {
+    if !scroll.is_finite() || !cell_height.is_finite() || cell_height <= 0.0 {
+        return Vec::new();
+    }
+    let total = *remainder + scroll;
+    let steps = (total / cell_height).trunc().clamp(-32.0, 32.0) as i32;
+    *remainder = total - steps as f32 * cell_height;
+    (0..steps.unsigned_abs())
+        .map(|_| {
+            sgr_mouse_report(
+                if steps > 0 { 65 } else { 64 },
+                position,
+                false,
+                false,
+                modifiers,
+            )
+        })
+        .collect()
+}
+
 
 fn special_glyph(glyph: &str) -> Option<SpecialGlyph> {
     let block = |left, top, width, height| {
@@ -281,7 +599,10 @@ fn append_tilde_if_missing(text: &mut String, key_pressed: bool) {
     }
 }
 
-fn search_scrollback(parser: &mut vt100::Parser, query: &str) -> Vec<SearchMatch> {
+fn search_scrollback<CB: vt100::Callbacks>(
+    parser: &mut vt100::Parser<CB>,
+    query: &str,
+) -> Vec<SearchMatch> {
     let query = query
         .chars()
         .flat_map(char::to_lowercase)
@@ -473,16 +794,20 @@ impl CellSelection {
     }
 }
 
-fn clear_terminal_scrollback(parser: &mut vt100::Parser, scrollback: usize) {
+fn clear_terminal_scrollback<CB: vt100::Callbacks + Clone>(
+    parser: &mut vt100::Parser<CB>,
+    scrollback: usize,
+) {
     parser.screen_mut().set_scrollback(0);
     let (rows, columns) = parser.screen().size();
     let state = parser.screen().state_formatted();
-    let mut cleared = vt100::Parser::new(rows, columns, scrollback);
+    let callbacks = parser.callbacks().clone();
+    let mut cleared = vt100::Parser::new_with_callbacks(rows, columns, scrollback, callbacks);
     cleared.process(&state);
     *parser = cleared;
 }
 
-fn preserve_scrolled_off_rows(parser: &mut vt100::Parser, rows: u16) {
+fn preserve_scrolled_off_rows<CB: vt100::Callbacks>(parser: &mut vt100::Parser<CB>, rows: u16) {
     let (current_rows, _) = parser.screen().size();
     let (cursor_row, _) = parser.screen().cursor_position();
     let rows_to_scroll = current_rows.saturating_sub(rows).min(cursor_row);
@@ -572,7 +897,7 @@ pub struct TerminalApp {
     debug: bool,
     draggable_title_bar: bool,
     colors: TerminalColors,
-    parser: vt100::Parser,
+    parser: vt100::Parser<TerminalCallbacks>,
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
@@ -587,6 +912,8 @@ pub struct TerminalApp {
     dimensions: (u16, u16),
     pending_resize: Option<(u16, u16, Instant)>,
     resize_diagnostics: Option<ResizeDiagnostics>,
+    last_mouse_position: Option<CellPosition>,
+    mouse_wheel_remainder: f32,
     selection: Option<CellSelection>,
     selecting: bool,
     scroll_remainder: f32,
@@ -660,8 +987,17 @@ impl TerminalApp {
             )?;
         }
 
+        let parser = vt100::Parser::new_with_callbacks(
+            24,
+            80,
+            config.scrollback,
+            TerminalCallbacks {
+                allow_osc52_clipboard: config.allow_osc52_clipboard,
+                ..TerminalCallbacks::default()
+            },
+        );
         Ok(Self {
-            parser: vt100::Parser::new(24, 80, config.scrollback),
+            parser,
             config,
             debug,
             draggable_title_bar,
@@ -680,6 +1016,8 @@ impl TerminalApp {
             dimensions: (24, 80),
             pending_resize: None,
             resize_diagnostics: None,
+            last_mouse_position: None,
+            mouse_wheel_remainder: 0.0,
             selection: None,
             selecting: false,
             scroll_remainder: 0.0,
@@ -717,6 +1055,8 @@ impl TerminalApp {
             Ok(()) => {
                 preserve_scrolled_off_rows(&mut self.parser, rows);
                 self.parser.screen_mut().set_size(rows, cols);
+                self.parser.callbacks_mut().hyperlinks.clear();
+                self.parser.callbacks_mut().active_hyperlink = None;
                 self.dimensions = (rows, cols);
                 true
             }
@@ -829,7 +1169,13 @@ impl TerminalApp {
                 let (screen_rows, screen_columns) = screen.size();
                 let visible_rows = rows.min(screen_rows as usize);
                 let visible_columns = columns.min(screen_columns as usize);
-                let row_offset = terminal_row_offset(rows, screen);
+                let callbacks = parser.callbacks();
+                let row_offset = terminal_row_offset(
+                    rows,
+                    screen,
+                    callbacks.shell_markers_seen,
+                    callbacks.at_shell_prompt,
+                );
                 let drawn_rows = visible_rows.min(rows.saturating_sub(row_offset));
                 geometry = Some((
                     cell_width,
@@ -891,6 +1237,7 @@ impl TerminalApp {
                         font,
                         colors,
                         row_offset,
+                        &callbacks.hyperlinks,
                     );
                 }
 
@@ -953,7 +1300,19 @@ impl TerminalApp {
                 columns,
                 row_offset,
             };
-            let (pressed, down, released, pointer, scroll, command_held) = {
+            let (
+                pressed,
+                down,
+                released,
+                pointer,
+                scroll,
+                command_held,
+                secondary,
+                middle_pressed,
+                middle_down,
+                middle_released,
+                shift_held,
+            ) = {
                 let input = ui.input();
                 (
                     input.pressed,
@@ -962,15 +1321,42 @@ impl TerminalApp {
                     input.pointer,
                     input.scroll,
                     input.command,
+                    input.secondary,
+                    input.middle_pressed,
+                    input.middle_down,
+                    input.middle_released,
+                    input.shift,
                 )
             };
+            let (mouse_mode, mouse_encoding) = {
+                let screen = self.parser.screen();
+                (
+                    screen.mouse_protocol_mode(),
+                    screen.mouse_protocol_encoding(),
+                )
+            };
+            let mouse_reporting = mouse_encoding == vt100::MouseProtocolEncoding::Sgr
+                && mouse_mode != vt100::MouseProtocolMode::None
+                && !shift_held;
 
             if pressed && response.hovered() && command_held {
                 if let Some(position) = pointer.and_then(|at| geometry.cell_at(at, false)) {
-                    clicked_url =
-                        url_at(self.parser.screen(), position.row as u16, position.column);
+                    clicked_url = (self.parser.screen().scrollback() == 0)
+                        .then(|| {
+                            hyperlink_at(
+                                self.parser.screen(),
+                                &self.parser.callbacks().hyperlinks,
+                                position.row as u16,
+                                position.column,
+                            )
+                        })
+                        .flatten()
+                        .or_else(|| {
+                            url_at(self.parser.screen(), position.row as u16, position.column)
+                        });
                 }
-            } else if pressed
+            } else if !mouse_reporting
+                && pressed
                 && response.hovered()
                 && let Some(position) = pointer.and_then(|at| geometry.cell_at(at, false))
             {
@@ -986,7 +1372,70 @@ impl TerminalApp {
                 });
                 self.selecting = true;
             }
-            if response.hovered() {
+            if mouse_reporting && response.hovered() {
+                let position = pointer
+                    .and_then(|at| geometry.cell_at(at, true))
+                    .or(self.last_mouse_position);
+                if let Some(position) = position {
+                    let modifiers = u8::from(shift_held) * 4 + u8::from(command_held) * 16;
+                    let mut reports = Vec::new();
+                    if pressed {
+                        reports.extend(sgr_mouse_report(0, position, false, false, modifiers));
+                        self.selecting = false;
+                    }
+                    if released && mouse_mode != vt100::MouseProtocolMode::Press {
+                        reports.extend(sgr_mouse_report(0, position, true, false, modifiers));
+                    }
+                    if middle_pressed {
+                        reports.extend(sgr_mouse_report(1, position, false, false, modifiers));
+                        self.selecting = false;
+                    }
+                    if middle_released && mouse_mode != vt100::MouseProtocolMode::Press {
+                        reports.extend(sgr_mouse_report(1, position, true, false, modifiers));
+                    }
+                    if secondary {
+                        reports.extend(sgr_mouse_report(2, position, false, false, modifiers));
+                        if mouse_mode != vt100::MouseProtocolMode::Press {
+                            reports.extend(sgr_mouse_report(2, position, true, false, modifiers));
+                        }
+                        self.selecting = false;
+                    }
+
+                    let moved = self.last_mouse_position != Some(position);
+                    if moved {
+                        match mouse_mode {
+                            vt100::MouseProtocolMode::ButtonMotion if down || middle_down => {
+                                reports.extend(sgr_mouse_report(
+                                    if middle_down { 1 } else { 0 },
+                                    position,
+                                    false,
+                                    true,
+                                    modifiers,
+                                ));
+                            }
+                            vt100::MouseProtocolMode::AnyMotion => {
+                                reports
+                                    .extend(sgr_mouse_report(3, position, false, true, modifiers));
+                            }
+                            _ => {}
+                        }
+                        self.last_mouse_position = Some(position);
+                    }
+                    if scroll != 0.0 {
+                        for report in wheel_mouse_reports(
+                            scroll,
+                            cell_height,
+                            &mut self.mouse_wheel_remainder,
+                            position,
+                            modifiers,
+                        ) {
+                            reports.extend(report);
+                        }
+                    }
+                    self.send(&reports);
+                }
+            }
+            if response.hovered() && !mouse_reporting {
                 let rows = scrollback_rows(-scroll, cell_height, &mut self.scroll_remainder);
                 if rows != 0 {
                     let current = self.parser.screen().scrollback() as isize;
@@ -1097,6 +1546,8 @@ impl TerminalApp {
             }
         }
 
+        let bracketed_paste_requested = ui.shortcut_pressed(Shortcut::command('v'))
+            || ui.shortcut_pressed(Shortcut::new(Key::Insert).shift());
         let text = ui.input().text.clone();
         #[cfg(windows)]
         let text = {
@@ -1107,7 +1558,17 @@ impl TerminalApp {
             append_tilde_if_missing(&mut text, key_pressed);
             text
         };
-        self.send(text.as_bytes());
+        if (ui.key_pressed(Key::Enter) || text.contains('\n') || text.contains('\r'))
+            && self.parser.callbacks().shell_markers_seen
+        {
+            self.parser.callbacks_mut().at_shell_prompt = false;
+        }
+        if !text.is_empty() && bracketed_paste_requested && self.parser.screen().bracketed_paste() {
+            let pasted = bracketed_paste(&text);
+            self.send(&pasted);
+        } else {
+            self.send(text.as_bytes());
+        }
         let mut sent_input = !text.is_empty();
         let screen = self.parser.screen();
         let application_cursor = screen.application_cursor();
@@ -1150,6 +1611,9 @@ impl TerminalApp {
             if key == Key::Copy && copy_selection {
                 continue;
             }
+            if key == Key::Insert && bracketed_paste_requested {
+                continue;
+            }
             if ui.key_pressed(key) {
                 sent_input = true;
                 let sequence = self
@@ -1187,6 +1651,21 @@ impl TerminalApp {
 
 impl App for TerminalApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        let callbacks = self.parser.callbacks();
+        let mut title = callbacks
+            .window_title
+            .clone()
+            .unwrap_or_else(|| "bubbletty".to_owned());
+        if let Some(current_directory) = &callbacks.current_directory {
+            title.push_str(" - ");
+            title.push_str(&current_directory.display().to_string());
+        }
+        ui.set_title(title);
+        if let Some(text) = self.parser.callbacks_mut().pending_clipboard_text.take() {
+            ui.copy_text(text);
+        }
+
+
         #[cfg(windows)]
         match crate::backdrop::window_bounds_diagnostics(ui) {
             Ok(diagnostics) => {
@@ -1285,6 +1764,28 @@ impl App for TerminalApp {
                     .text_sm()
                     .muted();
                 }
+                if self.debug {
+                    let callbacks = self.parser.callbacks();
+                    let prompt_state = if !callbacks.shell_markers_seen {
+                        "not detected"
+                    } else if callbacks.at_shell_prompt {
+                        "active"
+                    } else {
+                        "inactive"
+                    };
+                    let row_offset = terminal_row_offset(
+                        usize::from(self.dimensions.0),
+                        self.parser.screen(),
+                        callbacks.shell_markers_seen,
+                        callbacks.at_shell_prompt,
+                    );
+                    ui.text(format!(
+                        "Shell integration: {prompt_state}; prompt row offset {row_offset}"
+                    ))
+                    .text_sm()
+                    .muted();
+                }
+
                 if self.debug
                     && let Some(diagnostics) = self.resize_diagnostics
                 {
@@ -1344,6 +1845,10 @@ impl App for TerminalApp {
                 self.handle_input(ui);
             });
         });
+
+        if self.debug {
+        }
+
     }
 
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
@@ -1396,6 +1901,7 @@ impl App for TerminalApp {
                 ReaderEvent::ConfigReload(Ok(config)) => {
                     match config.terminal_colors() {
                         Ok(colors) => {
+                            self.parser.callbacks_mut().allow_osc52_clipboard = config.allow_osc52_clipboard;
                             self.config = config;
                             self.colors = colors;
                             if self.status.as_deref().is_some_and(|message| {
@@ -1441,6 +1947,7 @@ impl Drop for TerminalApp {
         }
     }
 }
+
 
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
@@ -1676,7 +2183,10 @@ fn draw_search_match(
     );
 }
 
-fn selection_text(parser: &mut vt100::Parser, selection: CellSelection) -> String {
+fn selection_text<CB: vt100::Callbacks>(
+    parser: &mut vt100::Parser<CB>,
+    selection: CellSelection,
+) -> String {
     let (screen_rows, screen_columns) = parser.screen().size();
     if screen_rows == 0 || screen_columns == 0 {
         return String::new();
@@ -1738,8 +2248,15 @@ fn draw_row(
     base_font: Font,
     colors: TerminalColors,
     row_offset: usize,
+    hyperlinks: &[HyperlinkSpan],
 ) {
-    let urls = urls_in_row(screen, row);
+    let mut urls = urls_in_row(screen, row);
+    urls.extend(
+        hyperlinks
+            .iter()
+            .filter(|link| link.row == row)
+            .map(|link| (link.start_column, link.end_column, link.url.clone())),
+    );
     let is_url_column = |column| {
         urls.iter()
             .any(|(start, end, _)| column >= *start && column <= *end)
@@ -1965,13 +2482,15 @@ fn draw_row_backgrounds(
 #[cfg(test)]
 mod tests {
     use super::{
-        CellPosition, CellSelection, DsrRequest, DsrScanner, GLYPH_EDGE_OVERLAP, Rect,
-        SpecialGlyph, TERMINAL_RESIZE_DEBOUNCE, TERMINAL_RIGHT_EDGE_INSET,
-        append_tilde_if_missing,
-        clear_terminal_scrollback, joined_glyph_rect, joined_horizontal_line_rect,
-        preserve_scrolled_off_rows, scrollback_rows, search_scrollback, selection_text,
-        special_glyph, special_glyph_at, terminal_columns, terminal_resize_ready,
-        terminal_row_offset, url_at, urls_in_row, valid_http_url,
+        CellPosition, CellSelection, DsrRequest, DsrScanner, GLYPH_EDGE_OVERLAP, HyperlinkSpan,
+        Rect, SpecialGlyph, TERMINAL_RESIZE_DEBOUNCE, TERMINAL_RIGHT_EDGE_INSET, TerminalCallbacks,
+        append_tilde_if_missing, bracketed_paste, clear_terminal_scrollback, decode_base64_text,
+        hyperlink_at, hyperlink_spans, joined_glyph_rect,
+        joined_horizontal_line_rect, parse_file_uri,
+        preserve_scrolled_off_rows, scrollback_rows,
+        search_scrollback, selection_text, sgr_mouse_report, special_glyph, special_glyph_at,
+        terminal_columns, terminal_resize_ready, terminal_row_offset, url_at, urls_in_row,
+        valid_http_url, wheel_mouse_reports,
     };
     use std::time::{Duration, Instant};
 
@@ -1984,22 +2503,148 @@ mod tests {
     }
 
     #[test]
-    fn terminal_row_offset_bottom_aligns_normal_screen_with_blank_rows() {
-        let mut parser = vt100::Parser::new(4, 12, 10);
-        parser.process(b"one\r\ntwo");
-
-        assert_eq!(terminal_row_offset(8, parser.screen()), 6);
+    fn bracketed_paste_adds_markers_without_changing_text() {
+        assert_eq!(
+            bracketed_paste("line 1\nline 2"),
+            b"\x1b[200~line 1\nline 2\x1b[201~".to_vec()
+        );
     }
 
     #[test]
-    fn terminal_row_offset_keeps_cursor_bottom_aligned_when_it_moves() {
-        let mut parser = vt100::Parser::new(4, 12, 10);
+    fn osc52_accepts_clipboard_writes_but_denies_reads() {
+        let mut parser = vt100::Parser::new_with_callbacks(
+            2,
+            12,
+            0,
+            TerminalCallbacks {
+                allow_osc52_clipboard: true,
+                ..TerminalCallbacks::default()
+            },
+        );
+        parser.process(b"\x1b]52;c;dGVzdA==\x07");
+        assert_eq!(
+            parser.callbacks().pending_clipboard_text.as_deref(),
+            Some("test")
+        );
+
+        parser.callbacks_mut().pending_clipboard_text = None;
+        parser.process(b"\x1b]52;c;?\x07");
+        assert_eq!(parser.callbacks().pending_clipboard_text, None);
+        assert_eq!(decode_base64_text(b"%%%="), None);
+
+        let mut denied = vt100::Parser::new_with_callbacks(2, 12, 0, TerminalCallbacks::default());
+        denied.process(b"\x1b]52;c;dGVzdA==\x07");
+        assert_eq!(denied.callbacks().pending_clipboard_text, None);
+    }
+
+    #[test]
+    fn osc7_updates_directory_and_osc133_tracks_prompt_state() {
+        let mut parser = vt100::Parser::new_with_callbacks(2, 12, 0, TerminalCallbacks::default());
+        parser.process(b"\x1b]7;file:///tmp/my%20folder\x07\x1b]133;A\x07");
+        assert_eq!(
+            parser.callbacks().current_directory,
+            parse_file_uri(b"file:///tmp/my%20folder")
+        );
+        assert!(parser.callbacks().shell_markers_seen);
+        assert!(parser.callbacks().at_shell_prompt);
+
+        parser.process(b"\x1b]133;C\x07\x1b]133;D;7\x07");
+        assert!(!parser.callbacks().at_shell_prompt);
+    }
+
+    #[test]
+    fn osc8_records_clickable_hyperlink_ranges() {
+        let mut parser = vt100::Parser::new_with_callbacks(2, 20, 0, TerminalCallbacks::default());
+        parser.process(b"\x1b]8;;https://example.com/a;b\x07text\x1b]8;;\x07");
+
+        assert_eq!(
+            parser.callbacks().hyperlinks,
+            vec![HyperlinkSpan {
+                row: 0,
+                start_column: 0,
+                end_column: 3,
+                url: "https://example.com/a;b".into(),
+                label: "text".into(),
+            }]
+        );
+        assert_eq!(
+            hyperlink_at(parser.screen(), &parser.callbacks().hyperlinks, 0, 2).as_deref(),
+            Some("https://example.com/a;b")
+        );
+        assert_eq!(
+            hyperlink_at(parser.screen(), &parser.callbacks().hyperlinks, 0, 4),
+            None
+        );
+        assert_eq!(
+            hyperlink_spans(
+                parser.screen(),
+                (0, 2),
+                (1, 2),
+                "https://example.com/a;b".into()
+            ),
+            vec![
+                HyperlinkSpan {
+                    row: 0,
+                    start_column: 2,
+                    end_column: 19,
+                    url: "https://example.com/a;b".into(),
+                    label: format!("xt{}", " ".repeat(16)),
+                },
+                HyperlinkSpan {
+                    row: 1,
+                    start_column: 0,
+                    end_column: 1,
+                    url: "https://example.com/a;b".into(),
+                    label: "  ".into(),
+                },
+            ]
+        );
+
+        parser.process(b"\x1b[1;1Hxxxx");
+        assert_eq!(
+            hyperlink_at(parser.screen(), &parser.callbacks().hyperlinks, 0, 2),
+            None
+        );
+    }
+
+    #[test]
+    fn sgr_mouse_encodes_clicks_modifiers_and_wheel_steps() {
+        let position = CellPosition { row: 1, column: 3 };
+        assert_eq!(
+            sgr_mouse_report(0, position, false, false, 4),
+            b"\x1b[<4;4;2M".to_vec()
+        );
+        assert_eq!(
+            sgr_mouse_report(0, position, true, false, 0),
+            b"\x1b[<0;4;2m".to_vec()
+        );
+
+        let mut remainder = 0.0;
+        assert_eq!(
+            wheel_mouse_reports(40.0, 20.0, &mut remainder, position, 0),
+            vec![b"\x1b[<65;4;2M".to_vec(); 2]
+        );
+        assert_eq!(remainder, 0.0);
+    }
+
+    #[test]
+    fn terminal_row_offset_does_not_guess_without_shell_markers() {
+        let parser = vt100::Parser::new(4, 12, 10);
+
+        assert_eq!(terminal_row_offset(8, parser.screen(), false, false), 0);
+    }
+
+    #[test]
+    fn terminal_row_offset_bottom_aligns_marked_shell_prompt() {
+        let mut parser =
+            vt100::Parser::new_with_callbacks(4, 12, 10, TerminalCallbacks::default());
         parser.process(b"one\r\ntwo");
-        let first_offset = terminal_row_offset(8, parser.screen());
+        parser.process(b"\x1b]133;A\x07");
+        let first_offset = terminal_row_offset(8, parser.screen(), true, true);
         let first_cursor_row = parser.screen().cursor_position().0;
 
         parser.process(b"\x1b[2B");
-        let second_offset = terminal_row_offset(8, parser.screen());
+        let second_offset = terminal_row_offset(8, parser.screen(), true, true);
         let second_cursor_row = parser.screen().cursor_position().0;
 
         assert_eq!(
@@ -2013,7 +2658,17 @@ mod tests {
         let mut parser = vt100::Parser::new(4, 12, 10);
         parser.process(b"\x1b[4;1Hbar\x1b[1;1H");
 
-        assert_eq!(terminal_row_offset(8, parser.screen()), 0);
+        assert_eq!(terminal_row_offset(8, parser.screen(), true, true), 0);
+    }
+
+    #[test]
+    fn terminal_row_offset_uses_shell_markers_to_avoid_shifting_command_output() {
+        let mut parser = vt100::Parser::new_with_callbacks(4, 12, 10, TerminalCallbacks::default());
+        parser.process(b"one\r\ntwo\x1b]133;C\x07");
+        assert_eq!(terminal_row_offset(8, parser.screen(), true, false), 0);
+
+        parser.process(b"\x1b]133;A\x07");
+        assert_eq!(terminal_row_offset(8, parser.screen(), true, true), 6);
     }
 
     #[test]
@@ -2021,7 +2676,7 @@ mod tests {
         let mut parser = vt100::Parser::new(4, 12, 10);
         parser.process(b"\x1b[?1049h");
 
-        assert_eq!(terminal_row_offset(8, parser.screen()), 0);
+        assert_eq!(terminal_row_offset(8, parser.screen(), false, false), 0);
     }
 
     #[test]
@@ -2172,7 +2827,7 @@ mod tests {
     #[test]
     fn parser_handles_documented_colors_alternate_screen_and_input_modes() {
         let mut parser = vt100::Parser::new(2, 12, 10);
-        parser.process(b"\x1b[38;2;12;34;56mcolor\x1b[?1h\x1b[?2004h");
+        parser.process(b"\x1b[38;2;12;34;56mcolor\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h");
 
         assert_eq!(
             parser.screen().cell(0, 0).expect("colored cell").fgcolor(),
@@ -2180,6 +2835,14 @@ mod tests {
         );
         assert!(parser.screen().application_cursor());
         assert!(parser.screen().bracketed_paste());
+        assert_eq!(
+            parser.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::ButtonMotion
+        );
+        assert_eq!(
+            parser.screen().mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
 
         parser.process(b"\x1b[?1049halternate");
         assert!(parser.screen().alternate_screen());

@@ -5,6 +5,9 @@
 # shell = "/usr/bin/fish"
 # shell_args = ["-l"]
 # working_directory = "."
+# Allow terminal applications to set the system clipboard with OSC 52.
+# Clipboard reads via OSC 52 are always denied.
+allow_osc52_clipboard = true
 # font_family = "JetBrains Mono"
 font_size = 14.0
 scrollback = 10000

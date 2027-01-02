@@ -14,6 +14,7 @@ pub struct Config {
     pub shell: Option<String>,
     pub shell_args: Vec<String>,
     pub working_directory: Option<PathBuf>,
+    pub allow_osc52_clipboard: bool,
     pub env: BTreeMap<String, String>,
     pub keybindings: BTreeMap<String, String>,
     pub font_family: Option<String>,
@@ -49,6 +50,7 @@ impl Default for Config {
             shell: None,
             shell_args: Vec::new(),
             working_directory: None,
+            allow_osc52_clipboard: true,
             env: BTreeMap::new(),
             keybindings: BTreeMap::new(),
             font_family: None,
@@ -386,6 +388,15 @@ mod tests {
         );
         assert_eq!(config.env.get("EDITOR").map(String::as_str), Some("nvim"));
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn osc52_clipboard_writes_are_enabled_by_default_and_configurable() {
+        assert!(Config::default().allow_osc52_clipboard);
+
+        let config: Config = toml::from_str("allow_osc52_clipboard = false")
+            .expect("parse OSC 52 clipboard setting");
+        assert!(!config.allow_osc52_clipboard);
     }
 
     #[test]
